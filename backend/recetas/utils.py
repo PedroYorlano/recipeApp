@@ -16,6 +16,7 @@ from google.genai import types
 from django.conf import settings
 
 from .models import AISLES, GlobalUsage
+from .units import preferred_unit
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ def list_collection(url):
 # Reglas comunes a todas las extracciones de recetas.
 INGREDIENT_RULES = f"""REGLAS PARA INGREDIENTES:
     - "quantity" DEBE ser un número decimal (ej: 200, 0.5, 1.5). Si no hay cantidad, usa null.
-    - "unit" es la unidad de medida como string (ej: "g", "ml", "cucharada", "taza", "unidad", "pizca"). Si no hay unidad, usa "".
+    - "unit" es la unidad de medida, abreviada. Preferí estas: "g", "kg", "ml", "l", "taza", "cda" (cucharada), "cdita" (cucharadita), "unidad", "diente", "pizca". Usá otra solo si ninguna sirve (ej: "lata", "paquete"). Si no hay unidad, usa "".
     - Siempre separa la cantidad numérica de la unidad. Ejemplo: "200g de harina" → quantity: 200, unit: "g", name: "harina"
     - Para cantidades como "3 huevos" → quantity: 3, unit: "unidad", name: "huevos"
     - Para "sal a gusto" → quantity: null, unit: "", name: "sal a gusto"
@@ -233,7 +234,7 @@ def clean_recipe(data) -> dict | None:
         ingredient = {
             'name': name,
             'quantity': _clean_quantity(item.get('quantity')),
-            'unit': _clean_text(item.get('unit'), MAX_UNIT, single_line=True),
+            'unit': preferred_unit(_clean_text(item.get('unit'), MAX_UNIT, single_line=True)),
         }
         if item.get('aisle') in AISLES:
             ingredient['aisle'] = item['aisle']

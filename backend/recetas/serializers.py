@@ -10,6 +10,7 @@ from rest_framework import serializers
 
 from .images import InvalidImage, image_from_base64, image_from_url
 from .models import Category, Favorite, Ingredient, MealPlan, Recipe, ShoppingListItem, Step, UserUsage
+from .units import preferred_unit
 
 
 def new_cover_image(request, img_b64, img_url):
@@ -78,7 +79,9 @@ class IngredientSerializer(serializers.ModelSerializer):
         fields = ['id', 'name', 'quantity', 'unit', 'order']
 
     def validate(self, data):
-        data['quantity'], data['unit'] = split_quantity_unit(data.get('quantity'), data.get('unit', ''))
+        quantity, unit = split_quantity_unit(data.get('quantity'), data.get('unit', ''))
+        # Siempre la misma forma ("cda", no "cucharada"): venga de la app, del MCP o de la IA.
+        data['quantity'], data['unit'] = quantity, preferred_unit(unit)
         return data
 
     def to_representation(self, instance):

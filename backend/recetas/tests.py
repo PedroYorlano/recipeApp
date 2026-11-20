@@ -22,6 +22,7 @@ from .models import (
 )
 from .net import FetchError, fetch_public
 from .shopping import consolidate, format_quantity, learn_from_recipe, normalize_name, resolve_aisles
+from .units import preferred_unit
 from . import utils as ai
 
 # Los tests nunca tocan el bucket real.
@@ -378,6 +379,39 @@ class ShoppingConsolidationTests(TestCase):
         client = APIClient()
         client.force_authenticate(user)
         self.assertEqual(client.get('/api/shopping/?week_start=ayer').status_code, 400)
+
+
+class PreferredUnitTests(TestCase):
+    """Las unidades se guardan siempre en la misma forma, sin importar quién cargó la receta."""
+
+    def test_formas_preferidas(self):
+        casos = {
+            'cucharadas': 'cda', 'Cucharada': 'cda', 'cdas.': 'cda', 'cucharadita': 'cdita',
+            'Cucharaditas de té': 'cdita', 'gr': 'g', 'Tazas': 'taza', 'u': 'unidad', 'dientes': 'diente',
+            # Sin equivalente exacto (o con otra escala): quedan como vinieron.
+            'kg': 'kg', 'litros': 'litros', 'chorro': 'chorro', ' lata  grande ': 'lata grande', '': '',
+        }
+        for escrita, esperada in casos.items():
+            self.assertEqual(preferred_unit(escrita), esperada, escrita)
+
+    def test_la_api_guarda_la_unidad_preferida(self):
+        user = User.objects.create_user('dani', 'dani@example.com', 'contraseña-segura')
+        client = APIClient()
+        client.force_authenticate(user)
+        r = client.post('/api/recetas/', {
+            'title': 'Granola', 'categories': [], 'steps': [{'order': 1, 'instruction': 'Hornear'}],
+            'ingredients': [
+                {'name': 'Miel', 'quantity': 2, 'unit': 'cucharadas', 'order': 1},
+                {'name': 'Canela', 'quantity': None, 'unit': '1 cucharadita', 'order': 2},
+            ],
+        }, format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual([i['unit'] for i in r.data['ingredients']], ['cda', 'cdita'])
+        self.assertEqual(list(Ingredient.objects.order_by('order').values_list('unit', flat=True)), ['cda', 'cdita'])
+
+    def test_el_borrador_de_la_ia_llega_normalizado(self):
+        borrador = ai.clean_recipe({'title': 'Flan', 'ingredients': [{'name': 'Azúcar', 'quantity': 3, 'unit': 'Cucharadas'}]})
+        self.assertEqual(borrador['ingredients'][0]['unit'], 'cda')
 
 
 class OtpTests(TestCase):
