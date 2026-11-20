@@ -146,7 +146,7 @@ def test_con_token_llama_a_la_api_como_el_usuario(app):
 
     tools = mensajes(tc.post('/mcp', headers=auth_headers, json=rpc('tools/list', id=2)))[0]
     nombres = {t['name'] for t in tools['result']['tools']}
-    assert len(nombres) == 9 and 'importar_desde_url' not in nombres
+    assert len(nombres) == 10 and 'eliminar_receta' in nombres and 'importar_desde_url' not in nombres
 
     r = tc.post('/mcp', headers=auth_headers, json=rpc('tools/call', {'name': 'listar_categorias', 'arguments': {}}, id=3))
     result = mensajes(r)[0]['result']

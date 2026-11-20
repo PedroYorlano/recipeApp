@@ -84,6 +84,7 @@ La contraseña queda solo en ese archivo, que es local: nunca la subas al repo. 
 | `ver_receta` | Muestra la receta completa. |
 | `crear_receta` | Guarda una receta nueva. |
 | `editar_receta` | Cambia solo los campos que le pases. Las listas de ingredientes y de pasos se reemplazan enteras. |
+| `eliminar_receta` | Borra una receta (y la saca del planificador). No se puede deshacer: Claude confirma antes cuál es. |
 | `importar_desde_url` | Arma un borrador con la IA a partir de un link de TikTok, Instagram, YouTube o una web de recetas. **No lo guarda.** Consume la cuota diaria. |
 | `listar_categorias` / `crear_categoria` | Lista las categorías o crea una. |
 | `ver_plan_semanal` / `planificar_comida` | Muestra el planificador o agrega una comida. |

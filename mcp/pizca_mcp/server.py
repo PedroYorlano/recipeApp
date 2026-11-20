@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .client import PizcaClient, PizcaError
@@ -24,20 +25,23 @@ INSTRUCCIONES = (
 # httpx loguea cada request en INFO: en Claude Desktop eso llena el log del servidor.
 logging.getLogger('httpx').setLevel(logging.WARNING)
 
-TOOLS: list = []
+TOOLS: list[tuple[Any, ToolAnnotations | None]] = []
 
 
-def tool(fn):
-    """Registra una tool. Se agregan al servidor en crear_servidor, para stdio o HTTP."""
-    TOOLS.append(fn)
-    return fn
+def tool(fn=None, *, annotations: ToolAnnotations | None = None):
+    """Registra una tool (@tool o @tool(annotations=...)). Se agregan al servidor en crear_servidor,
+    para stdio o HTTP."""
+    def registrar(f):
+        TOOLS.append((f, annotations))
+        return f
+    return registrar(fn) if fn is not None else registrar
 
 
 def crear_servidor(*, excluir: frozenset[str] = frozenset(), **kwargs: Any) -> MCPServer:
     server = MCPServer('pizca', instructions=INSTRUCCIONES, **kwargs)
-    for fn in TOOLS:
+    for fn, annotations in TOOLS:
         if fn.__name__ not in excluir:
-            server.add_tool(fn)
+            server.add_tool(fn, annotations=annotations)
     return server
 
 
@@ -227,6 +231,15 @@ def editar_receta(
     if not payload:
         raise PizcaError('No pasaste ningún campo para cambiar.')
     return _receta(client().patch(f'/api/recetas/{id}/', payload))
+
+
+@tool(annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True))
+def eliminar_receta(id: int) -> dict:
+    """Borra una receta del usuario para siempre (también la saca del planificador).
+    No se puede deshacer: antes confirmá con el usuario cuál es, con ver_receta o buscar_recetas."""
+    receta = client().get(f'/api/recetas/{id}/')
+    client().delete(f'/api/recetas/{id}/')
+    return {'eliminada': receta['title'], 'id': id}
 
 
 @tool

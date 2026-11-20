@@ -37,6 +37,8 @@ def api(monkeypatch):
         if path == '/api/recetas/' and request.method == 'POST':
             body = json.loads(request.content)
             return httpx.Response(201, json={**RECETA, 'title': body['title']})
+        if path == '/api/recetas/7/' and request.method == 'DELETE':
+            return httpx.Response(204)
         if path == '/api/recetas/7/':
             return httpx.Response(200, json=RECETA)
         if path == '/api/planner/':
@@ -109,3 +111,21 @@ def test_lunes():
     assert server._lunes('2026-11-13') == '2026-11-09'  # viernes → lunes
     with pytest.raises(PizcaError):
         server._lunes('13/11')
+
+
+def test_eliminar_receta(api):
+    assert server.eliminar_receta(7) == {'eliminada': 'Tortilla', 'id': 7}
+    assert [(r.method, r.url.path) for r in api if r.url.path == '/api/recetas/7/'] == [
+        ('GET', '/api/recetas/7/'), ('DELETE', '/api/recetas/7/'),
+    ]
+
+
+def test_eliminar_receta_que_no_existe(api):
+    with pytest.raises(PizcaError):
+        server.eliminar_receta(99)
+    assert not [r for r in api if r.method == 'DELETE']
+
+
+def test_eliminar_receta_avisa_que_es_destructiva():
+    tools = {t.name: t for t in server.crear_servidor()._tool_manager.list_tools()}
+    assert tools['eliminar_receta'].annotations.destructive_hint is True

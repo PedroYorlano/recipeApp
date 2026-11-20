@@ -169,3 +169,6 @@ class PizcaClient:
 
     def patch(self, path: str, payload: dict) -> Any:
         return self.request('PATCH', path, json=payload)
+
+    def delete(self, path: str) -> Any:
+        return self.request('DELETE', path)
