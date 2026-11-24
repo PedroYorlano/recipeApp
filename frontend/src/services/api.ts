@@ -71,7 +71,7 @@ const doRefresh = async (): Promise<string | null> => {
     }
     const data = await response.json().catch(() => null);
     if (!response.ok || !data?.access) throw new ApiError(response.status, data, messageFromBody(data));
-    // ROTATE_REFRESH_TOKENS está activo: si no guardamos el nuevo, la sesión muere a los 7 días del login.
+    // ROTATE_REFRESH_TOKENS está activo: si no guardamos el nuevo, la sesión muere a los 30 días del login.
     await saveTokens(data.access, data.refresh);
     return data.access;
 };

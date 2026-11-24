@@ -204,7 +204,7 @@ AUTHENTICATION_BACKENDS = ['recetas.backends.EmailOrUsernameModelBackend']
 
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=30),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
     'ROTATE_REFRESH_TOKENS': True,       # Emite nuevo refresh en cada uso
     'BLACKLIST_AFTER_ROTATION': False,
 }

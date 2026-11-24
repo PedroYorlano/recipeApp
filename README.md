@@ -103,7 +103,7 @@ Disponible como aplicación móvil nativa (iOS y Android) y web, todo desde el m
 
 ### Flujo de autenticación JWT
 
-1. El usuario hace login → el backend emite un **access token** (30 min) y un **refresh token** (7 días).
+1. El usuario hace login → el backend emite un **access token** (30 min) y un **refresh token** (30 días).
 2. El frontend guarda ambos tokens en `AsyncStorage`.
 3. Cada request autenticada incluye el access token en el header `Authorization: Bearer <token>`.
 4. Si el servidor responde `401`, el cliente intercepta automáticamente la respuesta, refresca el token usando el refresh token, y **reintenta la request original** de forma transparente (patrón mutex para evitar race conditions con requests paralelas).
@@ -340,7 +340,7 @@ Authorization: Bearer <access_token>
 ### Medidas implementadas
 
 **Autenticación y tokens**
-- JWT con access tokens de corta duración (30 min) y refresh tokens rotantes (7 días)
+- JWT con access tokens de corta duración (30 min) y refresh tokens rotantes (30 días)
 - Tokens almacenados en `AsyncStorage` (no en cookies, evita CSRF)
 - Auto-refresh transparente con mutex para evitar race conditions
 
