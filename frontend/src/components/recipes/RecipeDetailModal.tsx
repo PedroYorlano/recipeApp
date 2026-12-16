@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RecipeCover } from '../brand/RecipeCover';
 import { ICONS } from '../../constants/brand';
 import { Button } from '../ui/Button';
+import { PullToRefresh } from '../ui/PullToRefresh';
 import { AddToWeekSheet } from '../planner/AddToWeekSheet';
 import { CookingModeModal, CookingIngredient } from './CookingModeModal';
 import { detectTimers } from '../../utils/cooking';
@@ -209,10 +210,12 @@ interface ViewProps {
    * recuadrada debajo y no se muestran los botones flotantes.
    */
   brandHeader?: React.ReactNode;
+  /** Si está, se puede deslizar hacia abajo para actualizar. */
+  onRefresh?: () => Promise<unknown>;
 }
 
 /** Cuerpo del detalle. Lo usan el modal y la página pública /receta/[uuid]. */
-export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, footer, bottomBar, brandHeader }: ViewProps) => {
+export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, footer, bottomBar, brandHeader, onRefresh }: ViewProps) => {
   const insets = useSafeAreaInsets();
   const [currentServings, setCurrentServings] = useState(recipe.servings || 1);
   // Ingredientes tachados mientras se cocina (no se guarda).
@@ -274,7 +277,11 @@ export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, 
 
   return (
     <View className="flex-1 bg-pizca-fondo">
-      <ScrollView className="flex-1" showsVerticalScrollIndicator={false}>
+      <ScrollView
+        className="flex-1"
+        showsVerticalScrollIndicator={false}
+        refreshControl={onRefresh ? <PullToRefresh onRefresh={onRefresh} offset={insets.top} /> : undefined}
+      >
         {/* Portada: foto o ilustración */}
         {brandHeader ? (
           <View style={{ paddingTop: insets.top }} className="w-full max-w-3xl mx-auto">

@@ -1,4 +1,4 @@
-import React, { createContext, useState, useEffect, useContext, useCallback, useMemo } from 'react';
+import React, { createContext, useState, useEffect, useContext, useCallback, useMemo, useRef } from 'react';
 import { MealPlan, ShoppingListItem, Recipe } from '../types';
 import { useApp } from './AppContext';
 import { getRecipeImage } from '../utils';
@@ -67,6 +67,9 @@ interface PlannerContextType {
     getMergedPlanForSlot: (date: string, mealType: string) => MealPlan | DraftSlot | undefined;
     getPlansForDate: (date: string) => (MealPlan | DraftSlot)[];
     refreshPlans: () => Promise<void>;
+    /** Pull to refresh: no vacían la pantalla ni pisan los cambios sin guardar. Si fallan, tiran el error. */
+    pullPlans: () => Promise<void>;
+    pullShoppingList: () => Promise<void>;
 }
 
 const PlannerContext = createContext<PlannerContextType | undefined>(undefined);
@@ -94,19 +97,41 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
 
     const hasUnsavedChanges = Object.keys(draftSlots).length > 0 || removedIds.size > 0;
 
+    // Las respuestas de un pedido viejo (otra semana, o anterior a guardar) se descartan.
+    const plansRequestRef = useRef(0);
+    const shoppingRequestRef = useRef(0);
+
     const fetchPlans = useCallback(async () => {
+        const requestId = ++plansRequestRef.current;
         setIsLoadingPlans(true);
         try {
             const data = await getWeekPlans(weekStart);
+            if (requestId !== plansRequestRef.current) return;
             setServerPlans(data);
             // Clear drafts when loading fresh data
             setDraftSlots({});
             setRemovedIds(new Set());
         } catch (e) {
+            if (requestId !== plansRequestRef.current) return;
             console.warn('Error cargando el plan semanal', e);
             setServerPlans([]);
         } finally {
-            setIsLoadingPlans(false);
+            if (requestId === plansRequestRef.current) setIsLoadingPlans(false);
+        }
+    }, [weekStart]);
+
+    const pullPlans = useCallback(async () => {
+        const requestId = ++plansRequestRef.current;
+        try {
+            const data = await getWeekPlans(weekStart);
+            if (requestId !== plansRequestRef.current) return;
+            setServerPlans(data);
+            // Lo que ya se borró desde otro lado no hay que volver a borrarlo al guardar.
+            const ids = new Set(data.map(p => p.id));
+            setRemovedIds(prev => new Set([...prev].filter(id => ids.has(id))));
+        } finally {
+            // Por si reemplazó a una carga normal que estaba en curso.
+            if (requestId === plansRequestRef.current) setIsLoadingPlans(false);
         }
     }, [weekStart]);
 
@@ -244,14 +269,25 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
     // --- Shopping list actions ---
 
     const fetchShoppingListFn = useCallback(async () => {
+        const requestId = ++shoppingRequestRef.current;
         setIsLoadingShoppingList(true);
         try {
             const data = await getShoppingList(weekStart);
-            setShoppingList(data);
+            if (requestId === shoppingRequestRef.current) setShoppingList(data);
         } catch {
-            setShoppingList([]);
+            if (requestId === shoppingRequestRef.current) setShoppingList([]);
         } finally {
-            setIsLoadingShoppingList(false);
+            if (requestId === shoppingRequestRef.current) setIsLoadingShoppingList(false);
+        }
+    }, [weekStart]);
+
+    const pullShoppingList = useCallback(async () => {
+        const requestId = ++shoppingRequestRef.current;
+        try {
+            const data = await getShoppingList(weekStart);
+            if (requestId === shoppingRequestRef.current) setShoppingList(data);
+        } finally {
+            if (requestId === shoppingRequestRef.current) setIsLoadingShoppingList(false);
         }
     }, [weekStart]);
 
@@ -308,12 +344,14 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
         generateList, fetchShoppingList: fetchShoppingListFn,
         toggleItem, addShoppingItem, editShoppingItem, removeShoppingItem,
         getMergedPlanForSlot, getPlansForDate, refreshPlans: fetchPlans,
+        pullPlans, pullShoppingList,
     }), [
         weekStart, serverPlans, draftSlots, removedIds, hasUnsavedChanges, isLoadingPlans, isSaving,
         shoppingList, isLoadingShoppingList, isGeneratingList, canGoBack, canGoForward,
         goToPreviousWeek, goToNextWeek, assignRecipe, removeFromPlan, savePlan, discardChanges,
         generateList, fetchShoppingListFn, toggleItem, addShoppingItem, editShoppingItem,
         removeShoppingItem, getMergedPlanForSlot, getPlansForDate, fetchPlans,
+        pullPlans, pullShoppingList,
     ]);
 
     return <PlannerContext.Provider value={value}>{children}</PlannerContext.Provider>;

@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, Image, LayoutChangeEvent, View, ViewToken } from 'react-native';
+import { ActivityIndicator, FlatList, Image, LayoutChangeEvent, ScrollView, View, ViewToken } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Text } from '../../src/components/ui/Typography';
 import { Button } from '../../src/components/ui/Button';
+import { PullToRefresh } from '../../src/components/ui/PullToRefresh';
 import { ExploreCard } from '../../src/components/explore/ExploreCard';
 import { ILLUSTRATIONS } from '../../src/constants/brand';
 import { useTabBarSpace } from '../../src/components/FloatingTabBar';
@@ -39,34 +40,48 @@ export default function ExplorePage() {
   const cutoffRef = useRef<string | undefined>(undefined);
   const loadedAtRef = useRef(0);
   const busyRef = useRef(false);
+  // Cada arranque del feed tiene un número: una página pedida antes de actualizar no se suma al feed nuevo.
+  const feedIdRef = useRef(0);
 
   // --- Carga ---
 
-  const loadFirst = useCallback(async () => {
+  const fetchFirst = useCallback(async () => {
+    const feedId = ++feedIdRef.current;
     busyRef.current = true;
-    setLoading(true);
-    setFailed(false);
     try {
       const data = await getExploreService();
+      if (feedId !== feedIdRef.current) return;
+      setFailed(false);
       cutoffRef.current = data.cutoff;
       loadedAtRef.current = Date.now();
       setItems(data.results);
       setNextPage(data.next_page);
       listRef.current?.scrollToOffset({ offset: 0, animated: false });
-    } catch {
-      setFailed(true);
     } finally {
-      busyRef.current = false;
-      setLoading(false);
+      if (feedId === feedIdRef.current) busyRef.current = false;
     }
   }, []);
 
+  const loadFirst = useCallback(async () => {
+    setLoading(true);
+    setFailed(false);
+    try {
+      await fetchFirst();
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchFirst]);
+
   const loadMore = useCallback(async () => {
     if (nextPage === null || busyRef.current) return;
+    const feedId = feedIdRef.current;
     busyRef.current = true;
     setLoadingMore(true);
     try {
       const data = await getExploreService(cutoffRef.current, nextPage);
+      if (feedId !== feedIdRef.current) return;
       // Por las dudas, sin repetidas (una receta que se despublicó puede correr el orden).
       setItems(prev => {
         const known = new Set(prev.map(r => r.id));
@@ -76,7 +91,7 @@ export default function ExplorePage() {
     } catch {
       // Se reintenta solo al seguir scrolleando.
     } finally {
-      busyRef.current = false;
+      if (feedId === feedIdRef.current) busyRef.current = false;
       setLoadingMore(false);
     }
   }, [nextPage]);
@@ -84,12 +99,18 @@ export default function ExplorePage() {
   // --- Vistas: se juntan y se mandan en lote ---
 
   const pendingSeen = useRef(new Set<number>());
-  const flushSeen = useCallback(() => {
+  const flushSeen = useCallback(async () => {
     const ids = [...pendingSeen.current];
     if (!ids.length) return;
     pendingSeen.current.clear();
-    markExploreSeenService(ids).catch(() => {});
+    await markExploreSeenService(ids).catch(() => {});
   }, []);
+
+  // Primero se avisa qué se vio, para que arriba salga lo nuevo.
+  const refresh = useCallback(async () => {
+    await flushSeen();
+    await fetchFirst();
+  }, [flushSeen, fetchFirst]);
 
   const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: ViewToken<Row>[] }) => {
     for (const { item } of viewableItems) {
@@ -106,7 +127,7 @@ export default function ExplorePage() {
     };
   }, [loadFirst, flushSeen]));
 
-  useEffect(() => flushSeen, [flushSeen]);
+  useEffect(() => () => { flushSeen(); }, [flushSeen]);
 
   // --- Acciones ---
 
@@ -162,7 +183,9 @@ export default function ExplorePage() {
         title="No pudimos cargar Explorar"
         body="Revisá tu conexión y probá de nuevo."
         action={<Button title="Reintentar" onPress={loadFirst} />}
+        topInset={insets.top}
         bottomInset={tabBarSpace}
+        onRefresh={refresh}
       />
     );
   } else if (!items.length) {
@@ -172,7 +195,9 @@ export default function ExplorePage() {
         title="Todavía no hay recetas publicadas"
         body="Abrí una de tus recetas y tocá “Publicar en Explorar” para ser de las primeras."
         action={<Button title="Ir a mis recetas" onPress={() => router.push('/(tabs)')} />}
+        topInset={insets.top}
         bottomInset={tabBarSpace}
+        onRefresh={refresh}
       />
     );
   } else {
@@ -183,6 +208,7 @@ export default function ExplorePage() {
         data={rows}
         keyExtractor={row => (isEnd(row) ? 'end' : row.uuid)}
         renderItem={renderItem}
+        refreshControl={<PullToRefresh onRefresh={refresh} offset={insets.top} />}
         pagingEnabled
         snapToInterval={height}
         snapToAlignment="start"
@@ -216,15 +242,20 @@ export default function ExplorePage() {
   );
 }
 
-const Message = ({ illustration, title, body, action, bottomInset }: {
-  illustration: number; title: string; body: string; action: React.ReactNode; bottomInset: number;
+const Message = ({ illustration, title, body, action, topInset, bottomInset, onRefresh }: {
+  illustration: number; title: string; body: string; action: React.ReactNode; topInset: number; bottomInset: number;
+  onRefresh: () => Promise<void>;
 }) => (
-  <View className="flex-1 items-center justify-center px-8 gap-2 bg-pizca-fondo" style={{ paddingBottom: bottomInset }}>
+  <ScrollView
+    className="flex-1 bg-pizca-fondo"
+    contentContainerStyle={{ flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32, gap: 8, paddingBottom: bottomInset }}
+    refreshControl={<PullToRefresh onRefresh={onRefresh} offset={topInset} />}
+  >
     <Image source={illustration} style={{ width: 64, height: 70, marginBottom: 12 }} resizeMode="contain" />
     <Text className="font-display text-[28px] leading-[32px] text-pizca-marron text-center">{title}</Text>
     <Text className="text-[15px] leading-[22px] text-pizca-texto2 text-center mb-4">{body}</Text>
     {action}
-  </View>
+  </ScrollView>
 );
 
 const EndCard = ({ height, bottomInset, onRestart, onPublish }: {

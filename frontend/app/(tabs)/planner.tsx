@@ -19,6 +19,7 @@ import { addDays, getTodayISO, parseISODate } from '../../src/utils/dates';
 import { ICONS, ILLUSTRATIONS } from '../../src/constants/brand';
 import { AISLES, OTHER_AISLE } from '../../src/constants/aisles';
 import { useTabBarSpace } from '../../src/components/FloatingTabBar';
+import { PullToRefresh } from '../../src/components/ui/PullToRefresh';
 
 if (Platform.OS === 'android') {
     UIManager.setLayoutAnimationEnabledExperimental?.(true);
@@ -140,7 +141,7 @@ function WeekView({ onSwitchTab }: { onSwitchTab: (tab: TabView) => void }) {
         weekStart, isLoadingPlans, isSaving, hasUnsavedChanges, serverPlans, draftSlots, removedIds,
         canGoBack, canGoForward, goToPreviousWeek, goToNextWeek,
         getPlansForDate, getMergedPlanForSlot, removeFromPlan,
-        assignRecipe, savePlan, discardChanges, refreshPlans,
+        assignRecipe, savePlan, discardChanges, refreshPlans, pullPlans,
     } = usePlanner();
 
     // Al volver a la pestaña, traer el plan actualizado (recetas editadas o borradas desde el Inicio).
@@ -207,7 +208,11 @@ function WeekView({ onSwitchTab }: { onSwitchTab: (tab: TabView) => void }) {
 
     return (
         <View className="flex-1">
-            <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 16, gap: 16, paddingBottom: hasUnsavedChanges ? 110 : 32 }} showsVerticalScrollIndicator={false}>
+            <ScrollView
+                contentContainerStyle={{ padding: 20, paddingTop: 16, gap: 16, paddingBottom: hasUnsavedChanges ? 110 : 32 }}
+                showsVerticalScrollIndicator={false}
+                refreshControl={<PullToRefresh onRefresh={pullPlans} />}
+            >
                 {/* Semana */}
                 <View className="flex-row items-center justify-between">
                     <WeekArrow dir="left" disabled={!canGoBack} onPress={goToPreviousWeek} />
@@ -386,7 +391,7 @@ const sectionIcon = (category: string) =>
 function ShoppingView() {
     const {
         weekStart, shoppingList, isLoadingShoppingList, isGeneratingList, serverPlans,
-        generateList, fetchShoppingList, toggleItem,
+        generateList, fetchShoppingList, pullPlans, pullShoppingList, toggleItem,
         addShoppingItem, editShoppingItem, removeShoppingItem,
     } = usePlanner();
 
@@ -490,6 +495,7 @@ function ShoppingView() {
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
                 onScrollBeginDrag={collapseAndSave}
+                refreshControl={<PullToRefresh onRefresh={() => Promise.all([pullShoppingList(), pullPlans()])} />}
             >
                 {/* Resumen */}
                 <View className="flex-row items-center gap-3.5 p-3.5 rounded-[20px] bg-white border border-pizca-linea">

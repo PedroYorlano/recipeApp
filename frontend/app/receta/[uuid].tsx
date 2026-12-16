@@ -86,6 +86,7 @@ export default function SharedRecipePage() {
         recipe={recipe}
         onBack={goBack}
         backIcon="back"
+        onRefresh={async () => setRecipe(await getSharedRecipeService(uuid))}
         bottomBar={recipe.is_mine ? undefined : (
           <Button
             variant={recipe.saved_uuid ? 'outline' : 'primary'}
