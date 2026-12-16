@@ -12,6 +12,9 @@ import * as Linking from 'expo-linking';
 import Head from 'expo-router/head';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { PENDING_IMPORT_KEY, importModeForUrl } from '../src/utils/shareImport';
+import { PENDING_SAVE_KEY } from '../src/hooks/useSaveSharedRecipe';
+import { saveSharedRecipeService } from '../src/services/api';
+import { getErrorMessage, notify } from '../src/utils/dialogs';
 import { useFonts } from 'expo-font';
 import { Ranchers_400Regular } from '@expo-google-fonts/ranchers';
 import {
@@ -29,7 +32,7 @@ const MainLayout = () => {
     isCreateMenuVisible, setCreateMenuVisible,               // Para Modales
     formModalVisible, setFormModalVisible,
     editingRecipe, setEditingRecipe, saveRecipe, importRecipeAI, categories,
-    setCreateMode, setInitialImportUrl
+    setCreateMode, setInitialImportUrl, fetchRecipes,
   } = useApp();
 
   const [fontsLoaded, fontError] = useFonts({
@@ -77,6 +80,24 @@ const MainLayout = () => {
       })
       .catch(() => {});
   }, [isAuthenticated, setCreateMode, setInitialImportUrl, setFormModalVisible]);
+
+  // "Guardar en Pizca" desde una receta compartida sin sesión: se guarda apenas el usuario entra.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    AsyncStorage.getItem(PENDING_SAVE_KEY)
+      .then(async (uuid) => {
+        if (!uuid) return;
+        await AsyncStorage.removeItem(PENDING_SAVE_KEY);
+        try {
+          const copy = await saveSharedRecipeService(uuid);
+          fetchRecipes();
+          notify('Guardada en tu recetario', `"${copy.title}" ya está en tus recetas.`, undefined, 'success');
+        } catch (e) {
+          notify('Error', getErrorMessage(e, 'No pudimos guardar la receta.'), undefined, 'error');
+        }
+      })
+      .catch(() => {});
+  }, [isAuthenticated, fetchRecipes]);
 
   const segments = useSegments();
   const router = useRouter();

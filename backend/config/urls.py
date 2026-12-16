@@ -24,7 +24,7 @@ from recetas.views import (
     RecipeViewSet, CategoryViewSet, MealPlanViewSet, ShoppingListItemViewSet,
     import_collection_item_view, import_recipe_view, import_recipe_from_file_view, import_recipe_from_text_view,
     list_collection_view,
-    import_recipe_from_web_view, SharedRecipeView, RegisterView, RegisterVerifyView,
+    import_recipe_from_web_view, SharedRecipeView, SaveSharedRecipeView, ExploreView, ExploreSeenView, RegisterView, RegisterVerifyView,
     RegisterResendView, PasswordResetRequestView, PasswordResetVerifyView, current_user_view, ideas
 )
 from django.conf import settings
@@ -59,6 +59,9 @@ urlpatterns = [
     path('api/importar-texto/', import_recipe_from_text_view, name='importar_receta_texto'),
     path('api/importar-web/', import_recipe_from_web_view, name='importar_receta_web'),
     path('api/compartidas/<uuid:uuid>/', SharedRecipeView.as_view(), name='shared_recipe'),
+    path('api/compartidas/<uuid:uuid>/guardar/', SaveSharedRecipeView.as_view(), name='save_shared_recipe'),
+    path('api/explorar/', ExploreView.as_view(), name='explore'),
+    path('api/explorar/vistas/', ExploreSeenView.as_view(), name='explore_seen'),
     path('api/register/', RegisterView.as_view(), name='auth_register'),
     path('api/register/verify/', RegisterVerifyView.as_view(), name='auth_register_verify'),
     path('api/register/resend/', RegisterResendView.as_view(), name='auth_register_resend'),

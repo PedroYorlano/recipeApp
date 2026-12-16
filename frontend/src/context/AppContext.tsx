@@ -35,6 +35,8 @@ interface AppContextType {
     deleteRecipe: (id: number) => Promise<void>;
     toggleFavorite: (recipeId: number) => Promise<void>;
     markRecipePublic: (recipeId: number) => void;
+    /** Actualiza una receta de la lista con lo que devolvió el backend (p. ej. al publicarla). */
+    patchRecipe: (recipe: Recipe) => void;
     importRecipeAI: (url: string) => Promise<Recipe>;
     importRecipeAIAudio: (fileUri: string, fileName: string, fileType: string, webFile?: File) => Promise<Recipe>;
     importRecipeAIText: (text: string) => Promise<Recipe>;
@@ -225,6 +227,10 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
         setRecipes(prev => prev.map(r => (r.id === recipeId ? { ...r, is_public: true } : r)));
     }, []);
 
+    const patchRecipe = useCallback((recipe: Recipe) => {
+        setRecipes(prev => prev.map(r => (r.id === recipe.id ? { ...r, ...recipe } : r)));
+    }, []);
+
     const importRecipeAI = useCallback(async (url: string) => (await importRecipeService(url)).recipe, []);
     const importRecipeAIAudio = useCallback(
         async (fileUri: string, fileName: string, fileType: string, webFile?: File) =>
@@ -248,7 +254,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
         loading, loadingMore, hasMore: !!nextCursor,
         isAuthenticated, isAuthLoading, user,
         fetchRecipes, fetchMoreRecipes,
-        saveRecipe, deleteRecipe, toggleFavorite, markRecipePublic,
+        saveRecipe, deleteRecipe, toggleFavorite, markRecipePublic, patchRecipe,
         importRecipeAI, importRecipeAIAudio, importRecipeAIText, importRecipeAIWeb,
         login, register, verifyRegisterOTP, logout, createCategory,
         isCreateMenuVisible, setCreateMenuVisible,
@@ -259,7 +265,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
     }), [
         recipes, categories, selectedCategory, searchQuery, showFavorites, loading, loadingMore, nextCursor,
         isAuthenticated, isAuthLoading, user, fetchRecipes, fetchMoreRecipes, saveRecipe, deleteRecipe,
-        toggleFavorite, markRecipePublic, importRecipeAI, importRecipeAIAudio, importRecipeAIText,
+        toggleFavorite, markRecipePublic, patchRecipe, importRecipeAI, importRecipeAIAudio, importRecipeAIText,
         importRecipeAIWeb, login, register, verifyRegisterOTP, logout, createCategory,
         isCreateMenuVisible, formModalVisible, editingRecipe, createMode, initialImportUrl,
     ]);

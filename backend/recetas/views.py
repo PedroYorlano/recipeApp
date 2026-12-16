@@ -21,6 +21,7 @@ from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
+from django.utils.dateparse import parse_datetime
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
@@ -32,8 +33,10 @@ from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from .drafts import claim_draft, draft_key
+from .explore import MAX_PAGES, PAGE_SIZE, publish_missing, ranked_ids, save_copy, with_social
 from .models import (
-    OTP_TTL, Category, Favorite, GlobalUsage, Ingredient, MealPlan, PasswordResetOTP,
+    OTP_TTL, Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, MealPlan, PasswordResetOTP,
     PendingRegistration, Recipe, ShoppingListItem, UserUsage,
 )
 from .net import FetchError, fetch_public
@@ -127,11 +130,27 @@ def _ai_import(request, extract, failure_message, failure_status=status.HTTP_500
     return recipe, None
 
 
-def run_ai_import(request, extract, failure_message, failure_status=status.HTTP_500_INTERNAL_SERVER_ERROR):
-    """Importación que devuelve un borrador para que el usuario lo revise antes de guardar."""
-    recipe, failure = _ai_import(request, extract, failure_message, failure_status)
-    if failure:
-        return failure
+def run_ai_import(request, key, extract, failure_message, failure_status=status.HTTP_500_INTERNAL_SERVER_ERROR):
+    """
+    Importación que devuelve un borrador para que el usuario lo revise antes de guardar.
+    `key` (draft_key) identifica lo importado: repetir el pedido recupera el borrador sin pagar otra vez.
+    """
+    draft, is_owner = claim_draft(request.user, key)
+    if draft is None:
+        return error('Seguimos armando la receta. Probá de nuevo en un minuto.', status.HTTP_503_SERVICE_UNAVAILABLE)
+    if not is_owner:
+        return Response({'message': 'Receta importada', 'recipe': draft.recipe}, status=status.HTTP_201_CREATED)
+
+    recipe = None
+    try:
+        recipe, failure = _ai_import(request, extract, failure_message, failure_status)
+        if failure:
+            return failure
+        ImportDraft.objects.filter(pk=draft.pk).update(recipe=recipe)
+    finally:
+        if not recipe:
+            # Falló: el próximo intento arranca de cero.
+            ImportDraft.objects.filter(pk=draft.pk).delete()
     return Response({'message': 'Receta importada', 'recipe': recipe}, status=status.HTTP_201_CREATED)
 
 
@@ -167,17 +186,9 @@ class RecipeViewSet(viewsets.ModelViewSet):
     search_fields = ['title', 'description', 'ingredients__name']
 
     def get_queryset(self):
-        user = self.request.user
-        favorite_count = (
-            Favorite.objects.filter(recipe=OuterRef('pk'))
-            .values('recipe').annotate(n=Count('pk')).values('n')
-        )
         qs = (
-            Recipe.objects.filter(user=user)
-            .annotate(
-                is_favorite_annotated=Exists(Favorite.objects.filter(user=user, recipe=OuterRef('pk'))),
-                favorite_count_annotated=Coalesce(Subquery(favorite_count, output_field=IntegerField()), Value(0)),
-            )
+            with_social(Recipe.objects.filter(user=self.request.user), self.request.user)
+            .select_related('user')
             # Sin esto, cada receta de la página hace sus propias consultas de ingredientes, pasos y categorías.
             .prefetch_related('ingredients', 'steps', 'categories')
             .order_by('-created_at')
@@ -205,6 +216,30 @@ class RecipeViewSet(viewsets.ModelViewSet):
         Favorite.objects.get_or_create(user=request.user, recipe=recipe)
         return Response({'is_favorite': True, 'message': '¡Agregado a favoritos!'})
 
+    @action(detail=True, methods=['post', 'delete'])
+    def publish(self, request, pk=None):
+        """POST publica la receta en Explorar (si tiene lo necesario); DELETE la saca (el link sigue andando)."""
+        recipe = self.get_object()
+        if request.method == 'DELETE':
+            if recipe.published_at:
+                recipe.published_at = None
+                recipe.save(update_fields=['published_at'])
+            return Response(self.get_serializer(recipe).data)
+        if recipe.saved_from_id:
+            return error('Es una copia de la receta de otra persona: solo quien la creó puede publicarla.')
+        missing = publish_missing(recipe)
+        if missing:
+            return Response(
+                {'detail': 'Para publicarla le falta completar algunas cosas.', 'missing': missing},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not recipe.published_at:
+            # Publicada implica que se pueda abrir por link: el feed abre /receta/<uuid>.
+            recipe.published_at = timezone.now()
+            recipe.is_public = True
+            recipe.save(update_fields=['published_at', 'is_public'])
+        return Response(self.get_serializer(recipe).data)
+
 
 class SharedRecipeView(RetrieveAPIView):
     """Receta por uuid: las públicas para cualquiera y, con sesión, también las propias."""
@@ -216,13 +251,83 @@ class SharedRecipeView(RetrieveAPIView):
         visible = Q(is_public=True)
         if self.request.user.is_authenticated:
             visible |= Q(user=self.request.user)
-        return Recipe.objects.filter(visible).prefetch_related('ingredients', 'steps', 'categories')
+        return (
+            with_social(Recipe.objects.filter(visible), self.request.user)
+            .select_related('user').prefetch_related('ingredients', 'steps', 'categories')
+        )
 
     def get_object(self):
         try:
             return super().get_object()
         except Http404:
             raise NotFound('Esta receta no existe o ya no está compartida.')
+
+
+class SaveSharedRecipeView(APIView):
+    """"Guardar en mi recetario": copia una receta ajena que se ve por link o en Explorar."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, uuid):
+        original = Recipe.objects.filter(uuid=uuid, is_public=True).first()
+        if not original:
+            raise NotFound('Esta receta no existe o ya no está compartida.')
+        if original.user_id == request.user.id:
+            return error('Esta receta ya está en tu recetario.')
+        copy, created = save_copy(original, request.user)
+        copy = with_social(Recipe.objects.filter(pk=copy.pk), request.user).select_related('user').get()
+        data = RecipeSerializer(copy, context={'request': request}).data
+        return Response(data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+class ExploreView(APIView):
+    """
+    Feed de Explorar. La primera página fija el corte (`cutoff`) y las siguientes lo repiten,
+    así el orden no se mueve mientras se scrollea: GET /api/explorar/?cutoff=<iso>&page=<n>.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        now = timezone.now()
+        cutoff = parse_datetime(request.query_params.get('cutoff') or '')
+        if cutoff is None or timezone.is_naive(cutoff) or cutoff > now:
+            cutoff = now
+        try:
+            page = min(max(int(request.query_params.get('page', 0)), 0), MAX_PAGES)
+        except ValueError:
+            page = 0
+
+        ids = ranked_ids(request.user, cutoff)
+        page_ids = ids[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        recipes = {
+            r.pk: r for r in with_social(Recipe.objects.filter(pk__in=page_ids), request.user)
+            .select_related('user').prefetch_related('ingredients', 'steps', 'categories')
+        }
+        # Una receta que se despublicó entre las dos consultas simplemente no sale.
+        ordered = [recipes[pk] for pk in page_ids if pk in recipes]
+        has_next = len(ids) > (page + 1) * PAGE_SIZE
+        return Response({
+            'cutoff': cutoff.isoformat(),
+            'page': page,
+            'next_page': page + 1 if has_next else None,
+            'results': RecipeSerializer(ordered, many=True, context={'request': request}).data,
+        })
+
+
+class ExploreSeenView(APIView):
+    """Marca recetas de Explorar como vistas (la app las manda en lote): {"recipes": [ids]}."""
+    permission_classes = [IsAuthenticated]
+    MAX_IDS = 50
+
+    def post(self, request):
+        raw = request.data.get('recipes')
+        if not isinstance(raw, list) or len(raw) > self.MAX_IDS:
+            return error(f'Mandá una lista de hasta {self.MAX_IDS} recetas.')
+        ids = {x for x in raw if isinstance(x, int) and not isinstance(x, bool)}
+        valid = Recipe.objects.filter(pk__in=ids, published_at__isnull=False).values_list('pk', flat=True)
+        ExploreSeen.objects.bulk_create(
+            [ExploreSeen(user=request.user, recipe_id=pk) for pk in valid], ignore_conflicts=True,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
@@ -554,7 +659,7 @@ def import_recipe_view(request):
     if not is_allowed_video_url(url):
         return error('Solo se pueden importar videos de YouTube, TikTok, Instagram y Facebook.')
 
-    return run_ai_import(request, lambda: extract_from_video(url), VIDEO_FAILURE)
+    return run_ai_import(request, draft_key('video', [url.encode()]), lambda: extract_from_video(url), VIDEO_FAILURE)
 
 
 def remaining_imports_today(user):
@@ -668,7 +773,8 @@ def import_recipe_from_file_view(request):
             mp3_path = convert_audio_to_mp3(path)
             return extract_recipe_from_audio(mp3_path, '', None, require_audio=True)
 
-    return run_ai_import(request, extract, 'No pudimos entender el audio. Probá de nuevo en un rato.')
+    key = draft_key('audio', uploaded_file.chunks())
+    return run_ai_import(request, key, extract, 'No pudimos entender el audio. Probá de nuevo en un rato.')
 
 
 @api_view(['POST'])
@@ -682,7 +788,7 @@ def import_recipe_from_text_view(request):
         return error('El texto es demasiado largo (máximo 50.000 caracteres).')
 
     return run_ai_import(
-        request, lambda: extract_recipe_from_text(text),
+        request, draft_key('texto', [text.encode()]), lambda: extract_recipe_from_text(text),
         'No encontramos una receta en el texto. Probá sumando ingredientes y pasos.',
     )
 
@@ -718,7 +824,7 @@ def import_recipe_from_web_view(request):
         return recipe
 
     return run_ai_import(
-        request, extract,
+        request, draft_key('web', [url.encode()]), extract,
         'No pudimos sacar la receta de este sitio (algunos bloquean la lectura automática). '
         'Copiá el texto de la receta y usá "Pegar texto".',
         failure_status=status.HTTP_400_BAD_REQUEST,

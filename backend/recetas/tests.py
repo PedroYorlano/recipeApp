@@ -9,15 +9,18 @@ from django.contrib.auth.models import User
 from django.core import mail
 from django.core.cache import cache
 from django.db import connection
+from django.core.files.base import ContentFile
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
 
+from .drafts import draft_key
+from .explore import spread_authors
 from .images import InvalidImage, image_from_base64, image_from_url, process_image
 from .models import (
-    Category, Favorite, GlobalUsage, Ingredient, IngredientAisle, MealPlan, PasswordResetOTP, PendingRegistration, Recipe,
+    Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, IngredientAisle, MealPlan, PasswordResetOTP, PendingRegistration, Recipe,
     ShoppingListItem, Step, UserIngredientAisle, UserUsage,
 )
 from .net import FetchError, fetch_public
@@ -753,6 +756,8 @@ class GeminiSaturadoTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(self.user)
         cache.clear()  # throttles
+        ai._saturated_until.clear()
+        self.addCleanup(ai._saturated_until.clear)
         error = ai.genai_errors.ServerError(503, {'error': {'code': 503, 'message': 'high demand', 'status': 'UNAVAILABLE'}})
         patches = [
             mock.patch.object(ai.client.models, 'generate_content', side_effect=error),
@@ -779,21 +784,100 @@ class GeminiSaturadoTests(TestCase):
                         return_value=('/tmp/no-existe', '/tmp/no-existe/a.mp3', '200 g de harina', None)):
             r = self.client.post('/api/importar/', {'url': 'https://www.tiktok.com/@cocina/video/1'}, format='json')
         self.assert_saturado(r)
-        # 3 con el audio + 1 con el respaldo, y el plan B: 1 solo con la descripción + 1 con el respaldo.
+        # 4 con el audio (dos por modelo) y el plan B, solo con la descripción: una por modelo.
         self.assertEqual(self.generate.call_count, 6)
 
     def test_el_respaldo_salva_la_importacion(self):
         receta = mock.Mock(text='{"title": "Flan", "description": "", "ingredients": [], "steps": []}')
-        self.generate.side_effect = [self.generate.side_effect] * 3 + [receta]
+        self.generate.side_effect = [self.generate.side_effect, receta, receta]
         r = self.client.post('/api/importar-texto/', {'text': 'flan con dulce de leche'}, format='json')
         self.assertEqual(r.status_code, 201, r.content)
         modelos = [c.kwargs['model'] for c in self.generate.call_args_list]
-        self.assertEqual(modelos, [ai.GEMINI_MODEL] * 3 + [ai.GEMINI_FALLBACK_MODEL])
+        self.assertEqual(modelos, [ai.GEMINI_MODEL, ai.GEMINI_FALLBACK_MODEL])
+        ai.time.sleep.assert_not_called()
+
+        # La siguiente va directo al que anduvo, sin chocar otra vez con el saturado.
+        self.client.post('/api/importar-texto/', {'text': 'otra receta'}, format='json')
+        self.assertEqual(self.generate.call_args.kwargs['model'], ai.GEMINI_FALLBACK_MODEL)
+        self.assertEqual(self.generate.call_count, 3)
+
+    def test_pasado_el_rato_vuelve_al_principal(self):
+        receta = mock.Mock(text='{"title": "Flan", "description": "", "ingredients": [], "steps": []}')
+        self.generate.side_effect = [receta]
+        ai._saturated_until[ai.GEMINI_MODEL] = ai.time.monotonic() - 1
+        ai.extract_recipe_from_text('flan')
+        self.assertEqual(self.generate.call_args.kwargs['model'], ai.GEMINI_MODEL)
 
     @mock.patch.object(ai, 'GEMINI_FALLBACK_MODEL', '')
     def test_sin_respaldo(self):
         self.assert_saturado(self.client.post('/api/importar-texto/', {'text': 'flan'}, format='json'))
         self.assertEqual(self.generate.call_count, 3)
+
+
+class ImportDraftTests(TestCase):
+    """Repetir una importación (se cortó la conexión) no vuelve a pagar ni pierde la receta."""
+    URL = 'https://www.tiktok.com/@cocina/video/1'
+    RECIPE = {'title': 'Flan', 'description': '', 'ingredients': [], 'steps': []}
+
+    def setUp(self):
+        self.user = User.objects.create_user('lola', 'lola@example.com', 'contraseña-segura')
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        cache.clear()  # throttles
+        for p in (mock.patch('recetas.drafts.time.sleep'), mock.patch('recetas.views.extract_from_video')):
+            started = p.start()
+            self.addCleanup(p.stop)
+        self.extract = started
+        self.extract.return_value = self.RECIPE
+
+    def post(self, url=URL):
+        return self.client.post('/api/importar/', {'url': url}, format='json')
+
+    def imports(self):
+        return UserUsage.objects.get(user=self.user).import_count
+
+    def test_repetir_devuelve_el_borrador_sin_gastar(self):
+        self.assertEqual(self.post().status_code, 201)
+        r = self.post()
+        self.assertEqual((r.status_code, r.data['recipe']), (201, self.RECIPE))
+        self.assertEqual(self.extract.call_count, 1)
+        self.assertEqual(self.imports(), 1)
+
+    def test_cada_usuario_y_cada_link_tienen_su_borrador(self):
+        self.post()
+        self.post(self.URL + '2')
+        self.client.force_authenticate(User.objects.create_user('otro', 'otro@example.com', 'contraseña-segura'))
+        self.post()
+        self.assertEqual(self.extract.call_count, 3)
+
+    def test_vence_a_la_hora(self):
+        self.post()
+        ImportDraft.objects.update(created_at=timezone.now() - timedelta(minutes=61))
+        self.post()
+        self.assertEqual(self.extract.call_count, 2)
+
+    def test_si_falla_se_puede_reintentar(self):
+        self.extract.side_effect = [ai.AIUnavailableError('503'), self.RECIPE]
+        self.assertEqual(self.post().status_code, 503)
+        self.assertFalse(ImportDraft.objects.exists())
+        self.assertEqual(self.post().status_code, 201)
+
+    def test_espera_al_que_esta_en_curso(self):
+        draft = ImportDraft.objects.create(user=self.user, key=draft_key('video', [self.URL.encode()]))
+        listo = lambda _s: ImportDraft.objects.filter(pk=draft.pk).update(recipe=self.RECIPE)
+        with mock.patch('recetas.drafts.time.sleep', side_effect=listo):
+            r = self.post()
+        self.assertEqual((r.status_code, r.data['recipe']), (201, self.RECIPE))
+        self.extract.assert_not_called()
+
+    def test_en_curso_que_no_termina(self):
+        draft = ImportDraft.objects.create(user=self.user, key=draft_key('video', [self.URL.encode()]))
+        with mock.patch('recetas.drafts.MAX_WAIT_SECONDS', 2):
+            self.assertEqual(self.post().status_code, 503)
+        self.extract.assert_not_called()
+        # Si quedó colgado de un contenedor que murió, se vuelve a importar.
+        ImportDraft.objects.filter(pk=draft.pk).update(created_at=timezone.now() - timedelta(minutes=4))
+        self.assertEqual(self.post().status_code, 201)
 
 
 class GastoIATests(TestCase):
@@ -864,3 +948,192 @@ class GastoIATests(TestCase):
             r = self.client.post('/api/importar/', {'url': 'https://www.tiktok.com/@a/video/1'}, format='json')
         self.assertEqual(r.status_code, 400)
         self.assertEqual(self.imports(), 0)
+
+
+@override_settings(STORAGES=IN_MEMORY)
+class ExploreTests(TestCase):
+    def setUp(self):
+        self.ana = User.objects.create_user('ana', 'ana@example.com', 'contraseña-segura')
+        self.beto = User.objects.create_user('beto', 'beto@example.com', 'contraseña-segura')
+        self.caro = User.objects.create_user('caro', 'caro@example.com', 'contraseña-segura')
+        self.client = APIClient()
+        self.client.force_authenticate(self.beto)
+
+    def make_recipe(self, user, title='Tarta', published=True, hours_ago=1, image=True, shared=None, **extra):
+        is_public = published if shared is None else shared
+        recipe = Recipe(user=user, title=title, description='Rica y fácil', is_public=is_public, **extra)
+        if image:
+            recipe.image.save('foto.webp', ContentFile(b'webp'), save=False)
+        recipe.save()
+        Ingredient.objects.create(recipe=recipe, name='harina', quantity=Decimal('200'), unit='g')
+        Step.objects.create(recipe=recipe, order=1, instruction='Mezclar')
+        if published:
+            Recipe.objects.filter(pk=recipe.pk).update(published_at=timezone.now() - timedelta(hours=hours_ago))
+            recipe.refresh_from_db()
+        return recipe
+
+    def feed(self, **params):
+        r = self.client.get('/api/explorar/', params)
+        self.assertEqual(r.status_code, 200, r.content)
+        return r
+
+    def titles(self, **params):
+        return [x['title'] for x in self.feed(**params).data['results']]
+
+    # --- Publicar ---
+
+    def test_publicar_pide_lo_que_falta(self):
+        recipe = Recipe.objects.create(user=self.beto, title='Sopa')
+        r = self.client.post(f'/api/recetas/{recipe.pk}/publish/')
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.data['missing'], ['image', 'description', 'ingredients', 'steps'])
+
+    def test_publicar_y_despublicar(self):
+        recipe = self.make_recipe(self.beto, published=False)
+        r = self.client.post(f'/api/recetas/{recipe.pk}/publish/')
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertIsNotNone(r.data['published_at'])
+        self.assertTrue(r.data['is_public'])
+
+        r = self.client.delete(f'/api/recetas/{recipe.pk}/publish/')
+        self.assertIsNone(r.data['published_at'])
+        recipe.refresh_from_db()
+        self.assertTrue(recipe.is_public)  # el link sigue andando
+        self.assertEqual(APIClient().get(f'/api/compartidas/{recipe.uuid}/').status_code, 200)
+
+    def test_no_se_publica_una_receta_ajena_ni_por_patch(self):
+        ajena = self.make_recipe(self.ana, published=False)
+        self.assertEqual(self.client.post(f'/api/recetas/{ajena.pk}/publish/').status_code, 404)
+        mia = self.make_recipe(self.beto, published=False)
+        self.client.patch(f'/api/recetas/{mia.pk}/', {'published_at': timezone.now().isoformat()}, format='json')
+        mia.refresh_from_db()
+        self.assertIsNone(mia.published_at)
+
+    def test_dejar_de_compartir_la_saca_de_explorar(self):
+        recipe = self.make_recipe(self.beto)
+        self.client.patch(f'/api/recetas/{recipe.pk}/', {'is_public': False}, format='json')
+        recipe.refresh_from_db()
+        self.assertIsNone(recipe.published_at)
+
+    # --- Feed ---
+
+    def test_feed_muestra_solo_publicadas_ajenas(self):
+        self.make_recipe(self.ana, 'Publicada')
+        self.make_recipe(self.ana, 'Solo por link', published=False, shared=True)
+        self.make_recipe(self.ana, 'Sin foto', image=False)
+        self.make_recipe(self.beto, 'Mía')
+        Recipe.objects.create(user=self.ana, title='Privada')
+        r = self.feed()
+        self.assertEqual([x['title'] for x in r.data['results']], ['Publicada'])
+        item = r.data['results'][0]
+        self.assertEqual(item['author'], 'ana')
+        self.assertFalse(item['is_mine'])
+        self.assertIsNone(item['saved_uuid'])
+
+    def test_lo_nuevo_y_lo_guardado_sube(self):
+        self.make_recipe(self.ana, 'Vieja', hours_ago=48)
+        self.make_recipe(self.caro, 'Nueva', hours_ago=1)
+        self.assertEqual(self.titles(), ['Nueva', 'Vieja'])
+        popular = self.make_recipe(self.ana, 'Popular', hours_ago=20)
+        for i in range(30):
+            save_user = User.objects.create_user(f'u{i}')
+            Recipe.objects.create(user=save_user, title='Copia', saved_from=popular)
+        self.assertEqual(self.titles()[0], 'Popular')
+
+    def test_lo_visto_va_al_final(self):
+        nueva = self.make_recipe(self.ana, 'Nueva', hours_ago=1)
+        self.make_recipe(self.caro, 'Vieja', hours_ago=48)
+        r = self.client.post('/api/explorar/vistas/', {'recipes': [nueva.pk, 999999, 'x']}, format='json')
+        self.assertEqual(r.status_code, 204)
+        self.assertEqual(ExploreSeen.objects.filter(user=self.beto).count(), 1)
+        # Visto en esta sesión: cuenta recién en la próxima (con un cutoff nuevo).
+        cutoff = (timezone.now() - timedelta(minutes=1)).isoformat()
+        self.assertEqual(self.titles(cutoff=cutoff), ['Nueva', 'Vieja'])
+        self.assertEqual(self.titles(), ['Vieja', 'Nueva'])
+
+    def test_paginas_con_corte_fijo(self):
+        for i in range(12):
+            self.make_recipe(self.ana if i % 2 else self.caro, f'R{i}', hours_ago=i + 1)
+        first = self.feed()
+        self.assertEqual(len(first.data['results']), 10)
+        self.assertEqual(first.data['next_page'], 1)
+        cutoff = first.data['cutoff']
+        self.make_recipe(self.ana, 'Recién publicada', hours_ago=0)
+        second = self.feed(cutoff=cutoff, page=1)
+        self.assertEqual(len(second.data['results']), 2)
+        self.assertIsNone(second.data['next_page'])
+        seen = [x['title'] for x in first.data['results'] + second.data['results']]
+        self.assertEqual(len(set(seen)), 12)
+        self.assertNotIn('Recién publicada', seen)
+
+    def test_reparte_autores(self):
+        items = [{'user_id': u} for u in [1, 1, 1, 2, 3]]
+        self.assertEqual([x['user_id'] for x in spread_authors(items)], [1, 2, 1, 3, 1])
+
+    def test_feed_no_hace_una_consulta_por_receta(self):
+        for i in range(2):
+            self.make_recipe(self.ana, f'A{i}')
+        with CaptureQueriesContext(connection) as few:
+            self.feed()
+        for i in range(8):
+            self.make_recipe(self.caro, f'C{i}')
+        with CaptureQueriesContext(connection) as many:
+            self.feed()
+        self.assertEqual(len(few), len(many))
+
+    # --- Guardar ---
+
+    def test_guardar_copia_publicada_o_por_link(self):
+        for published in (True, False):
+            original = self.make_recipe(self.ana, f'Original {published}', published=published, shared=True,
+                                        original_url='https://www.tiktok.com/@x/video/1')
+            r = self.client.post(f'/api/compartidas/{original.uuid}/guardar/')
+            self.assertEqual(r.status_code, 201, r.content)
+            copy = Recipe.objects.get(uuid=r.data['uuid'])
+            self.assertEqual(copy.user, self.beto)
+            self.assertEqual(copy.saved_from, original)
+            self.assertIsNone(copy.published_at)
+            self.assertFalse(copy.is_public)
+            self.assertEqual(r.data['source_domain'], 'tiktok.com')
+            self.assertEqual(copy.ingredients.count(), 1)
+            self.assertEqual(copy.steps.count(), 1)
+            self.assertNotEqual(copy.image.name, original.image.name)
+
+            # Dos veces: devuelve la misma copia.
+            again = self.client.post(f'/api/compartidas/{original.uuid}/guardar/')
+            self.assertEqual(again.status_code, 200)
+            self.assertEqual(again.data['uuid'], r.data['uuid'])
+
+            shared = self.client.get(f'/api/compartidas/{original.uuid}/')
+            self.assertEqual(shared.data['saved_uuid'], r.data['uuid'])
+            self.assertEqual(shared.data['saved_count'], 1)
+
+    def test_una_copia_no_se_publica(self):
+        original = self.make_recipe(self.ana)
+        r = self.client.post(f'/api/compartidas/{original.uuid}/guardar/')
+        self.assertTrue(r.data['is_copy'])
+        self.assertEqual(self.client.post(f'/api/recetas/{r.data["id"]}/publish/').status_code, 400)
+
+    def test_guardar_privada_o_propia(self):
+        privada = Recipe.objects.create(user=self.ana, title='Privada')
+        self.assertEqual(self.client.post(f'/api/compartidas/{privada.uuid}/guardar/').status_code, 404)
+        mia = self.make_recipe(self.beto)
+        self.assertEqual(self.client.post(f'/api/compartidas/{mia.uuid}/guardar/').status_code, 400)
+        anon = APIClient().post(f'/api/compartidas/{mia.uuid}/guardar/')
+        self.assertEqual(anon.status_code, 401)
+
+    def test_borrar_la_original_no_rompe_la_copia(self):
+        original = self.make_recipe(self.ana)
+        r = self.client.post(f'/api/compartidas/{original.uuid}/guardar/')
+        copy = Recipe.objects.get(uuid=r.data['uuid'])
+        with self.captureOnCommitCallbacks(execute=True):
+            original.delete()
+        copy.refresh_from_db()
+        self.assertIsNone(copy.saved_from)
+        self.assertTrue(copy.image.storage.exists(copy.image.name))
+
+    def test_lo_guardado_sale_del_feed(self):
+        original = self.make_recipe(self.ana, 'Guardada')
+        self.make_recipe(self.caro, 'Otra')
+        self.client.post(f'/api/compartidas/{original.uuid}/guardar/')
+        self.assertEqual(self.titles(), ['Otra'])

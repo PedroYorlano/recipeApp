@@ -257,62 +257,73 @@ client = genai.Client(api_key=GENAI_API_KEY)
 
 # El Flash-Lite actual: el más barato de Gemini con audio y sin fecha de apagado. Se cambia desde el .env sin tocar código.
 GEMINI_MODEL = config('GEMINI_MODEL', default='gemini-3.5-flash-lite')
-# Si el principal sigue saturado (429/5xx) se prueba una vez con este; la saturación es por modelo.
+# Si el principal está saturado (429/5xx) se prueba enseguida con este; la saturación es por modelo.
 # Vacío = sin respaldo. Ojo: gemini-3.1-flash-lite se apaga el 2027-05-07.
 GEMINI_FALLBACK_MODEL = config('GEMINI_FALLBACK_MODEL', default='gemini-3.1-flash-lite')
 # Tope de la respuesta (la salida es lo caro). Una receta de 50 ingredientes y 50 pasos usa ~5000.
 GEMINI_MAX_OUTPUT_TOKENS = 8192
 
 
+# Un modelo que dio 429/5xx pasa al final de la fila por este rato, así la próxima importación no
+# vuelve a esperarlo. Es por proceso: cada worker lo descubre con una sola llamada fallida.
+GEMINI_COOLDOWN_SECONDS = 5 * 60
+_saturated_until = {}
+
+
 def generate_json(contents, retries=3, wait=10, schema=None):
     """
     Llama a Gemini pidiendo JSON (con `schema`, uno que respete ese JSON Schema) y devuelve un dict.
-    Reintenta si se pasó la cuota (429), si Google falla (5xx) o si el JSON vino roto.
-    Si lo primero persiste prueba una vez con GEMINI_FALLBACK_MODEL y, si tampoco, tira
-    AIUnavailableError. Cualquier otro error (key inválida, modelo inexistente) se propaga de una.
+    Si un modelo da 429/5xx o un JSON roto prueba enseguida con el otro (la saturación es por modelo)
+    y espera `wait` segundos solo cuando ya fallaron los dos. Hace hasta `retries` llamadas, más una
+    si hay respaldo; si siguen saturados tira AIUnavailableError. Cualquier otro error (key inválida,
+    modelo inexistente) se propaga de una.
     Cada llamada, reintentos incluidos, descuenta del cupo global del día; sin cupo tira AIQuotaError.
     """
-    try:
-        return _generate_json(GEMINI_MODEL, contents, retries, wait, schema)
-    except AIQuotaError:
-        raise
-    except AIUnavailableError:
-        if not GEMINI_FALLBACK_MODEL or GEMINI_FALLBACK_MODEL == GEMINI_MODEL:
-            raise
-        logger.warning('%s sigue saturado; se prueba con %s.', GEMINI_MODEL, GEMINI_FALLBACK_MODEL)
-        return _generate_json(GEMINI_FALLBACK_MODEL, contents, 1, wait, schema)
-
-
-def _generate_json(model, contents, retries, wait, schema):
-    for attempt in range(1, retries + 1):
-        if not GlobalUsage.try_reserve(settings.PIZCA_MAX_GEMINI_REQUESTS_PER_DAY):
-            logger.warning('Sin cupo diario de Gemini: no se llama a %s.', model)
-            raise AIQuotaError('Se llegó al tope diario de llamadas a Gemini')
+    models = [m for m in dict.fromkeys((GEMINI_MODEL, GEMINI_FALLBACK_MODEL)) if m]
+    # sort es estable: si los dos (o ninguno) están saturados, el principal queda primero.
+    models.sort(key=lambda m: _saturated_until.get(m, 0) > time.monotonic())
+    max_calls = retries + len(models) - 1
+    broken = 0
+    for call in range(max_calls):
+        if call and call % len(models) == 0:
+            time.sleep(wait)
+        model = models[call % len(models)]
         try:
-            result = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
-                ),
-            )
-            data = json.loads(result.text)
-            if isinstance(data, list):
-                data = data[0] if data else {}
+            data = _call_gemini(model, contents, schema)
+            _saturated_until.pop(model, None)
             return data
         except genai_errors.APIError as e:
             if e.code != 429 and (e.code or 0) < 500:
                 raise
-            logger.warning('%s respondió %s (intento %s/%s).', model, e.code, attempt, retries)
-            if attempt == retries:
+            _saturated_until[model] = time.monotonic() + GEMINI_COOLDOWN_SECONDS
+            logger.warning('%s respondió %s (llamada %s/%s).', model, e.code, call + 1, max_calls)
+            if call + 1 == max_calls:
                 raise AIUnavailableError(f'{model} respondió {e.code}') from e
         except json.JSONDecodeError:
-            logger.warning('Gemini devolvió un JSON inválido (intento %s/%s).', attempt, retries)
-            if attempt == retries:
+            broken += 1  # estas sí se pagan: no pasan de `retries`
+            logger.warning('%s devolvió un JSON inválido (llamada %s/%s).', model, call + 1, max_calls)
+            if broken == retries or call + 1 == max_calls:
                 raise
-        time.sleep(wait)
+
+
+def _call_gemini(model, contents, schema):
+    if not GlobalUsage.try_reserve(settings.PIZCA_MAX_GEMINI_REQUESTS_PER_DAY):
+        logger.warning('Sin cupo diario de Gemini: no se llama a %s.', model)
+        raise AIQuotaError('Se llegó al tope diario de llamadas a Gemini')
+    result = client.models.generate_content(
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_json_schema=schema,
+            max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+        ),
+    )
+    data = json.loads(result.text)
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    return data
+
 
 def convert_audio_to_mp3(input_path):
     """

@@ -1,13 +1,13 @@
 import * as Linking from 'expo-linking';
 import React, { useEffect, useMemo, useState } from 'react';
-import { Image, Modal, Platform, ScrollView, Share, TouchableOpacity, View } from 'react-native';
+import { Image, Modal, ScrollView, TouchableOpacity, View } from 'react-native';
 import { Text } from '../ui/Typography';
 import { Recipe } from '../../types';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { formatQuantity, scaleQuantity, getRecipeImage } from '../../utils';
 import { toGrams } from '../../utils/units';
 import { useApp } from '../../context/AppContext';
-import { Share as ShareIcon, Pencil, Trash2, X, Plus, Minus, ExternalLink, Heart, Users, ArrowLeft, Play, ChevronRight, Check, CalendarPlus } from 'lucide-react-native';
+import { Share as ShareIcon, Pencil, Trash2, X, Plus, Minus, ExternalLink, Heart, Users, ArrowLeft, Play, ChevronRight, Check, CalendarPlus, Compass } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RecipeCover } from '../brand/RecipeCover';
 import { ICONS } from '../../constants/brand';
@@ -16,8 +16,9 @@ import { AddToWeekSheet } from '../planner/AddToWeekSheet';
 import { CookingModeModal, CookingIngredient } from './CookingModeModal';
 import { detectTimers } from '../../utils/cooking';
 import { notify, confirmAction, getErrorMessage, closeDialogOr } from '../../utils/dialogs';
-import { setRecipePublicService } from '../../services/api';
-import { getShareUrl } from '../../constants';
+import { setRecipePublicService, unpublishRecipeService } from '../../services/api';
+import { shareRecipeLink } from '../../utils/shareRecipe';
+import { PublishSheet } from './PublishSheet';
 import { DialogHost } from '../ui/DialogHost';
 
 type Measure = 'volume' | 'grams';
@@ -34,10 +35,26 @@ interface Props {
 
 /** Modal de detalle de una receta propia (con favoritos, compartir, editar y borrar). */
 export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }: Props) => {
-  const { toggleFavorite, markRecipePublic } = useApp();
+  const { toggleFavorite, markRecipePublic, patchRecipe } = useApp();
   const [addingToWeek, setAddingToWeek] = useState(false);
+  const [publishing, setPublishing] = useState(false);
 
   if (!recipe) return null;
+
+  const handleUnpublish = async () => {
+    if (!recipe.id) return;
+    const ok = await confirmAction({
+      title: 'Dejar de publicar',
+      message: 'Sale de Explorar. Quienes ya la guardaron conservan su copia, y el link sigue andando.',
+      confirmText: 'Sacar de Explorar',
+    });
+    if (!ok) return;
+    try {
+      patchRecipe(await unpublishRecipeService(recipe.id));
+    } catch (e) {
+      notify('Error', getErrorMessage(e, 'No pudimos sacarla de Explorar.'));
+    }
+  };
 
   const handleShare = async () => {
     if (!recipe.uuid || !recipe.id) return;
@@ -46,7 +63,7 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
     if (!recipe.is_public) {
       const ok = await confirmAction({
         title: 'Compartir receta',
-        message: 'Cualquiera que tenga el link va a poder ver esta receta (no editarla).',
+        message: 'Cualquiera que tenga el link va a poder verla y guardarse una copia. No aparece en Explorar a menos que la publiques.',
         confirmText: 'Compartir',
       });
       if (!ok) return;
@@ -59,18 +76,7 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
       }
     }
 
-    const link = getShareUrl(recipe.uuid);
-    const message = `¡Mirá esta receta de ${recipe.title}!\n${link}`;
-    try {
-      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && !navigator.share) {
-        await navigator.clipboard.writeText(link);
-        notify('Link copiado', 'Pegalo donde quieras compartir la receta.');
-        return;
-      }
-      await Share.share({ message });
-    } catch (error) {
-      console.error(error);
-    }
+    await shareRecipeLink(recipe);
   };
 
   const handleToggleFavorite = async () => {
@@ -103,6 +109,9 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
             </RoundButton>
           </>
         }
+        footer={
+          <ExploreStatus recipe={recipe} onPublish={() => setPublishing(true)} onUnpublish={handleUnpublish} />
+        }
         bottomBar={
           <Button
             variant="cook"
@@ -113,8 +122,55 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
         }
       />
       <AddToWeekSheet visible={addingToWeek} recipe={recipe} onClose={() => setAddingToWeek(false)} />
+      <PublishSheet
+        visible={publishing}
+        recipe={recipe}
+        onClose={() => setPublishing(false)}
+        onEdit={onEdit}
+        onPublished={patchRecipe}
+      />
       <DialogHost />
     </Modal>
+  );
+};
+
+/** Al pie del detalle: publicarla en Explorar, o cómo le va si ya está publicada. */
+const ExploreStatus = ({ recipe, onPublish, onUnpublish }: { recipe: Recipe; onPublish: () => void; onUnpublish: () => void }) => {
+  // Una copia de la receta de otra persona no se vuelve a publicar como propia.
+  if (recipe.is_copy) return null;
+  if (recipe.published_at) {
+    const saved = recipe.saved_count ?? 0;
+    return (
+      <View className="bg-white rounded-[24px] p-[18px] gap-2">
+        <View className="flex-row items-center gap-2">
+          <Compass size={20} color="#0C4B20" strokeWidth={2.2} />
+          <Text className="text-[17px] font-extrabold text-pizca-albahaca">Publicada en Explorar</Text>
+        </View>
+        <Text className="text-sm text-pizca-texto2">
+          {saved ? `${saved} ${saved === 1 ? 'persona la guardó' : 'personas la guardaron'} en su recetario.` : 'Todavía nadie la guardó.'}
+        </Text>
+        <TouchableOpacity onPress={onUnpublish} className="self-start py-1" accessibilityRole="button">
+          <Text className="text-sm font-extrabold text-pizca-tomate-texto">Dejar de publicar</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+  return (
+    <TouchableOpacity
+      onPress={onPublish}
+      activeOpacity={0.85}
+      className="flex-row items-center gap-3.5 bg-pizca-crema rounded-[24px] p-4"
+      accessibilityRole="button"
+    >
+      <View className="w-12 h-12 rounded-full bg-white items-center justify-center">
+        <Compass size={22} color="#3F3128" strokeWidth={2.2} />
+      </View>
+      <View className="flex-1 gap-0.5">
+        <Text className="text-pizca-marron font-extrabold text-[17px]">Publicar en Explorar</Text>
+        <Text className="text-pizca-texto2 font-bold text-[13px]">Que otras personas la descubran y la guarden</Text>
+      </View>
+      <ChevronRight size={20} color="#3F3128" strokeWidth={2.4} />
+    </TouchableOpacity>
   );
 };
 

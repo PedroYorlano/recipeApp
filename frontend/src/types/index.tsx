@@ -31,7 +31,24 @@ export interface Recipe {
   remove_image?: boolean; // Bandera para marcar imagen para eliminación
   is_favorite?: boolean; // Si el usuario actual marcó como favorita
   favorite_count?: number; // Total de likes (para futuro módulo social)
-  is_public?: boolean;
+  is_public?: boolean; // se ve por link
+  published_at?: string | null; // además aparece en Explorar
+  author?: string;
+  is_mine?: boolean;
+  saved_count?: number; // cuántas personas la guardaron en su recetario
+  saved_uuid?: string | null; // mi copia, si la guardé
+  source_domain?: string | null; // "tiktok.com", para dar crédito en Explorar
+  is_copy?: boolean; // la guardé de otra persona (no se puede publicar)
+}
+
+/** Lo que le falta a una receta para publicarla (lo devuelve el backend). */
+export type PublishRequirement = 'image' | 'description' | 'ingredients' | 'steps';
+
+export interface ExplorePage {
+  cutoff: string;
+  page: number;
+  next_page: number | null;
+  results: Recipe[];
 }
 
 export interface Category {

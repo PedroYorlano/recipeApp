@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.contrib.auth.models import User
 from django.db import models, transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.db.models.signals import post_delete, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
@@ -49,14 +49,25 @@ class Recipe(models.Model):
     original_url = models.URLField(blank=True, null=True)
     servings = models.PositiveIntegerField(blank=True, null=True)
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='recipes') 
+    # is_public: se ve por link (/receta/<uuid>). published_at: además aparece en Explorar.
     is_public = models.BooleanField(default=False)
+    published_at = models.DateTimeField(blank=True, null=True)
+    # La receta de otra persona de la que salió esta copia ("Guardar en mi recetario").
+    saved_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='copies')
     prep_time = models.PositiveIntegerField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         # La lista principal: recetas de un usuario, las más nuevas primero (paginación por cursor).
-        indexes = [models.Index(fields=['user', '-created_at'], name='recipe_user_created_idx')]
+        indexes = [
+            models.Index(fields=['user', '-created_at'], name='recipe_user_created_idx'),
+            models.Index(fields=['-published_at'], name='recipe_published_idx', condition=Q(published_at__isnull=False)),
+        ]
+        constraints = [
+            # Una sola copia por persona de cada receta, aunque toque "Guardar" dos veces.
+            models.UniqueConstraint(fields=['user', 'saved_from'], name='recipe_one_copy_per_user'),
+        ]
 
     def __str__(self):
         return self.title
@@ -100,6 +111,16 @@ class Favorite(models.Model):
         return f"{self.user.username} ♥ {self.recipe.title}"
 
 
+class ExploreSeen(models.Model):
+    """Recetas de Explorar que la persona ya vio: el feed muestra primero las que no."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='explore_seen')
+    recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE, related_name='seen_by')
+    seen_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('user', 'recipe')
+
+
 class UserUsage(models.Model):
     """Uso diario por usuario — limita importaciones de IA por día."""
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='usage')
@@ -139,6 +160,20 @@ class UserUsage(models.Model):
 
     def __str__(self):
         return f"{self.user.username}: {self.import_count} imports ({self.last_reset})"
+
+
+class ImportDraft(models.Model):
+    """Receta importada que todavía no se guardó (ver drafts.py). `recipe` vacío = en curso."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='import_drafts')
+    key = models.CharField(max_length=64)  # hash de lo que se importó
+    recipe = models.JSONField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('user', 'key')
+
+    def __str__(self):
+        return f"{self.user.username}: {'listo' if self.recipe else 'en curso'}"
 
 
 class GlobalUsage(models.Model):

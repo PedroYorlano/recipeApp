@@ -9,6 +9,9 @@ import { Button } from '../../src/components/ui/Button';
 import { useApp } from '../../src/context/AppContext';
 import { getSharedRecipeService } from '../../src/services/api';
 import { Recipe } from '../../src/types';
+import { useSaveSharedRecipe } from '../../src/hooks/useSaveSharedRecipe';
+import { notify } from '../../src/utils/dialogs';
+import { Bookmark, BookmarkCheck } from 'lucide-react-native';
 
 /**
  * Receta compartida (/receta/<uuid>). Pública: se ve sin sesión.
@@ -20,6 +23,7 @@ export default function SharedRecipePage() {
   const router = useRouter();
   const [recipe, setRecipe] = useState<Recipe | null>(null);
   const [error, setError] = useState(false);
+  const { save, savingUuid } = useSaveSharedRecipe();
 
   useEffect(() => {
     if (!uuid) return;
@@ -32,6 +36,24 @@ export default function SharedRecipePage() {
   const goBack = () => {
     if (router.canGoBack()) router.back();
     else router.replace(isAuthenticated ? '/(tabs)' : '/');
+  };
+
+  const handleSave = async () => {
+    if (!recipe) return;
+    if (recipe.saved_uuid) {
+      router.push(`/receta/${recipe.saved_uuid}`);
+      return;
+    }
+    if (!isAuthenticated) {
+      // Queda pendiente y se guarda sola apenas entra (app/_layout.tsx).
+      await save(recipe);
+      router.push('/register');
+      return;
+    }
+    const copy = await save(recipe);
+    if (!copy) return;
+    setRecipe({ ...recipe, saved_uuid: copy.uuid, saved_count: (recipe.saved_count ?? 0) + 1 });
+    notify('Guardada en tu recetario', 'Ya está en tus recetas: podés editarla y sumarla a la semana.', undefined, 'success');
   };
 
   if (error) {
@@ -64,6 +86,17 @@ export default function SharedRecipePage() {
         recipe={recipe}
         onBack={goBack}
         backIcon="back"
+        bottomBar={recipe.is_mine ? undefined : (
+          <Button
+            variant={recipe.saved_uuid ? 'outline' : 'primary'}
+            title={recipe.saved_uuid ? 'Ya está en tu recetario · Ver' : isAuthenticated ? 'Guardar en mi recetario' : 'Guardar en Pizca'}
+            icon={recipe.saved_uuid
+              ? <BookmarkCheck size={20} color="#3F3128" strokeWidth={2.2} />
+              : <Bookmark size={20} color="#3F3128" strokeWidth={2.2} />}
+            loading={savingUuid === recipe.uuid}
+            onPress={handleSave}
+          />
+        )}
         brandHeader={
           isAuthenticated ? undefined : (
             <View className="h-16 px-4 pt-3 flex-row items-center justify-between">

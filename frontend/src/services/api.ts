@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import { AppState } from 'react-native';
 import { API_BASE } from '../constants';
-import { Category, IdeasResponse, MealPlan, Recipe, ShoppingListItem, User } from '../types';
+import { Category, ExplorePage, IdeasResponse, MealPlan, Recipe, ShoppingListItem, User } from '../types';
 
 // --- Errores ---
 
@@ -213,12 +215,72 @@ export const getSharedRecipeService = async (uuid: string): Promise<Recipe> => {
     }
 };
 
+/** "Guardar en mi recetario": copia una receta ajena (por link o de Explorar). Si ya la tenías, devuelve esa. */
+export const saveSharedRecipeService = (uuid: string) =>
+    request<Recipe>(`/compartidas/${uuid}/guardar/`, { method: 'POST' });
+
+// --- Explorar ---
+
+/** Publica en Explorar. Si falta algo, tira ApiError con `data.missing` (ver PublishRequirement). */
+export const publishRecipeService = (id: number) => request<Recipe>(`/recetas/${id}/publish/`, { method: 'POST' });
+
+export const unpublishRecipeService = (id: number) => request<Recipe>(`/recetas/${id}/publish/`, { method: 'DELETE' });
+
+/** Página del feed. La primera (sin cutoff) fija el corte; las siguientes lo repiten. */
+export const getExploreService = (cutoff?: string, page = 0) => {
+    const params = new URLSearchParams({ page: String(page) });
+    if (cutoff) params.append('cutoff', cutoff);
+    return request<ExplorePage>(`/explorar/?${params}`);
+};
+
+export const markExploreSeenService = (ids: number[]) =>
+    request<void>('/explorar/vistas/', { method: 'POST', body: { recipes: ids } });
+
 // --- Importar con IA (todas devuelven { message, recipe }) ---
 
 interface ImportResponse { message: string; recipe: Recipe }
 
+const IMPORT_KEEP_AWAKE_TAG = 'pizca-importar';
+const MAX_IMPORT_RECONNECTS = 2;
+
+/** Espera a que la app esté en primer plano (en la web, la pestaña visible). */
+const untilActive = () => new Promise<void>(resolve => {
+    if (AppState.currentState === 'active') return resolve();
+    const subscription = AppState.addEventListener('change', state => {
+        if (state !== 'active') return;
+        subscription.remove();
+        resolve();
+    });
+});
+
+/**
+ * Pedido de importación. Tarda, y el celular corta la conexión si se bloquea o se cambia de app:
+ * deja la pantalla prendida y, si igual se corta, repite el pedido al volver. El backend guarda el
+ * borrador, así que repetir devuelve la misma receta sin gastar otra importación.
+ */
+const importRequest = async (path: string, body: unknown): Promise<ImportResponse> => {
+    activateKeepAwakeAsync(IMPORT_KEEP_AWAKE_TAG).catch(() => {});
+    try {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                const data = await request<ImportResponse | null>(path, { method: 'POST', body });
+                // request() devuelve null si la conexión se cortó a mitad de la respuesta.
+                if (data?.recipe) return data;
+                throw new Error('Se cortó la conexión. Probá de nuevo.');
+            } catch (e) {
+                // Si el backend contestó con un error, repetir no ayuda.
+                if (e instanceof ApiError || e instanceof SessionExpiredError || attempt >= MAX_IMPORT_RECONNECTS) throw e;
+                await untilActive();
+                await new Promise(resolve => setTimeout(resolve, 1500)); // que vuelva la red
+            }
+        }
+    } finally {
+        deactivateKeepAwake(IMPORT_KEEP_AWAKE_TAG).catch(() => {});
+    }
+};
+
 export const importRecipeService = (url: string) =>
-    request<ImportResponse>('/importar/', { method: 'POST', body: { url } });
+    importRequest('/importar/', { url });
 
 // --- Colecciones (TikTok y playlists de YouTube) ---
 
@@ -247,14 +309,14 @@ export const importRecipeServiceAudio = (fileUri: string, fileName: string, file
     } else {
         formData.append('file', { uri: fileUri, name: fileName, type: fileType } as unknown as Blob);
     }
-    return request<ImportResponse>('/importar-archivo/', { method: 'POST', body: formData });
+    return importRequest('/importar-archivo/', formData);
 };
 
 export const importRecipeServiceText = (text: string) =>
-    request<ImportResponse>('/importar-texto/', { method: 'POST', body: { text } });
+    importRequest('/importar-texto/', { text });
 
 export const importRecipeServiceWeb = (url: string) =>
-    request<ImportResponse>('/importar-web/', { method: 'POST', body: { url } });
+    importRequest('/importar-web/', { url });
 
 // --- Categorías ---
 

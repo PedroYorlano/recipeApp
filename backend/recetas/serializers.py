@@ -1,4 +1,5 @@
 import re
+from urllib.parse import urlparse
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -116,16 +117,27 @@ class RecipeSerializer(serializers.ModelSerializer):
     is_favorite = serializers.SerializerMethodField()
     favorite_count = serializers.SerializerMethodField()
 
+    # Explorar y recetas compartidas
+    author = serializers.CharField(source='user.username', read_only=True)
+    is_mine = serializers.SerializerMethodField()
+    saved_count = serializers.SerializerMethodField()
+    saved_uuid = serializers.SerializerMethodField()  # la copia propia de esta receta, si la guardaste
+    source_domain = serializers.SerializerMethodField()
+    is_copy = serializers.SerializerMethodField()  # la guardaste de otra persona
+
     class Meta:
         model = Recipe
         fields = [
             'uuid', 'id', 'title', 'description', 'servings', 'prep_time',
             'categories', 'categories_details', 'original_url',
             'ingredients', 'steps', 'image', 'image_base64', 'image_url', 'remove_image',
-            'is_favorite', 'favorite_count', 'is_public',
+            'is_favorite', 'favorite_count', 'is_public', 'published_at',
+            'author', 'is_mine', 'saved_count', 'saved_uuid', 'source_domain', 'is_copy',
         ]
         extra_kwargs = {
-            'image': {'read_only': True}
+            'image': {'read_only': True},
+            # Solo se cambia con /recetas/<id>/publish/, que revisa que la receta esté completa.
+            'published_at': {'read_only': True},
         }
 
     def validate_ingredients(self, value):
@@ -166,6 +178,26 @@ class RecipeSerializer(serializers.ModelSerializer):
             return obj.favorite_count_annotated
         return obj.favorited_by.count()
 
+    def get_is_mine(self, obj):
+        request = self.context.get('request')
+        return bool(request and request.user.is_authenticated and obj.user_id == request.user.id)
+
+    def get_saved_count(self, obj):
+        if hasattr(obj, 'saved_count_annotated'):
+            return obj.saved_count_annotated
+        return obj.copies.count()
+
+    def get_saved_uuid(self, obj):
+        value = getattr(obj, 'saved_uuid_annotated', None)
+        return str(value) if value else None
+
+    def get_is_copy(self, obj):
+        return obj.saved_from_id is not None
+
+    def get_source_domain(self, obj):
+        host = urlparse(obj.original_url or '').hostname or ''
+        return host.removeprefix('www.').removeprefix('m.') or None
+
     @staticmethod
     def _create_ingredients(recipe, ingredients_data):
         Ingredient.objects.bulk_create(
@@ -205,6 +237,9 @@ class RecipeSerializer(serializers.ModelSerializer):
 
         for field, value in validated_data.items():
             setattr(instance, field, value)
+        # Si deja de verse por link, tampoco puede seguir en Explorar.
+        if validated_data.get('is_public') is False:
+            instance.published_at = None
 
         # Imagen de portada: una nueva gana sobre "quitar".
         image = new_cover_image(self.context['request'], img_b64, img_url)
