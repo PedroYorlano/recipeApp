@@ -2,7 +2,7 @@ from django.contrib import admin
 
 from .models import (
     Category, Favorite, GlobalUsage, Ingredient, IngredientAisle, MealPlan, PasswordResetOTP,
-    PendingRegistration, Recipe, ShoppingListItem, Step, UserIngredientAisle, UserUsage,
+    PendingRegistration, Recipe, ShoppingListItem, ShoppingListRecipe, Step, UserIngredientAisle, UserUsage,
 )
 
 
@@ -49,6 +49,12 @@ class MealPlanAdmin(admin.ModelAdmin):
 class ShoppingListItemAdmin(admin.ModelAdmin):
     list_display = ('user', 'week_start', 'ingredient_name', 'quantity', 'category', 'is_checked', 'is_manual')
     list_select_related = ('user',)
+
+
+@admin.register(ShoppingListRecipe)
+class ShoppingListRecipeAdmin(admin.ModelAdmin):
+    list_display = ('user', 'week_start', 'recipe', 'servings')
+    list_select_related = ('user', 'recipe')
 
 
 @admin.register(IngredientAisle)

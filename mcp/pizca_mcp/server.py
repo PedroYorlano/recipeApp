@@ -327,7 +327,7 @@ def planificar_comida(
 def ver_lista_de_compras(
     semana: Annotated[str | None, Field(description='Cualquier día de la semana, AAAA-MM-DD. Vacío = esta semana.')] = None,
 ) -> dict:
-    """La lista de compras de la semana, agrupada por góndola. Se genera desde el planificador de la app."""
+    """La lista de compras de la semana, agrupada por góndola. Sale del plan y de las recetas sumadas a Compras en la app."""
     lunes = _lunes(semana)
     items = client().get('/api/shopping/', week_start=lunes)
     por_gondola: dict[str, list[dict]] = {}
@@ -340,7 +340,7 @@ def ver_lista_de_compras(
     return {'semana_del': lunes, 'gondolas': por_gondola} if items else {
         'semana_del': lunes,
         'gondolas': {},
-        'nota': 'No hay lista para esa semana. Se arma desde Planificar, en la app.',
+        'nota': 'No hay lista para esa semana. Se arma en la app, desde Planificar → Compras.',
     }
 
 

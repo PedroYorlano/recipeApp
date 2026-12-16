@@ -10,12 +10,12 @@ import { ChevronLeft, ChevronRight, Plus, Trash2, X, Check, RefreshCw } from 'lu
 import { Text, TextInput } from '../../src/components/ui/Typography';
 import { Button } from '../../src/components/ui/Button';
 import { usePlanner, DraftSlot } from '../../src/context/PlannerContext';
-import { MealPlan, Recipe, ShoppingListItem } from '../../src/types';
+import { MealPlan, Recipe, ShoppingListItem, ShoppingListRecipe } from '../../src/types';
 import { RecipePickerModal } from '../../src/components/planner/RecipePickerModal';
 import { IdeasChat } from '../../src/components/planner/IdeasChat';
-import { MEALS } from '../../src/components/planner/AddToWeekSheet';
-import { notify, confirmAction } from '../../src/utils/dialogs';
-import { addDays, getTodayISO, parseISODate } from '../../src/utils/dates';
+import { MEALS } from '../../src/constants/meals';
+import { notify, confirmAction, getErrorMessage } from '../../src/utils/dialogs';
+import { addDays, formatDayMonth, getTodayISO, parseISODate } from '../../src/utils/dates';
 import { ICONS, ILLUSTRATIONS } from '../../src/constants/brand';
 import { AISLES, OTHER_AISLE } from '../../src/constants/aisles';
 import { useTabBarSpace } from '../../src/components/FloatingTabBar';
@@ -33,7 +33,6 @@ const MONTH_NAMES = [
     'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
     'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre',
 ];
-const MONTH_SHORT = ['ene.', 'feb.', 'mar.', 'abr.', 'may.', 'jun.', 'jul.', 'ago.', 'sep.', 'oct.', 'nov.', 'dic.'];
 
 type TabView = 'week' | 'shopping' | 'ideas';
 const TABS: { key: TabView; label: string }[] = [
@@ -57,17 +56,7 @@ const formatWeekRange = (weekStart: string): string => {
     if (start.getMonth() === end.getMonth()) {
         return `${start.getDate()} – ${end.getDate()} de ${MONTH_NAMES[end.getMonth()]}`;
     }
-    return `${start.getDate()} de ${MONTH_SHORT[start.getMonth()]} – ${end.getDate()} de ${MONTH_NAMES[end.getMonth()]}`;
-};
-
-/** "Semana del 9 al 15 de nov." */
-const formatWeekShort = (weekStart: string): string => {
-    const start = parseISODate(weekStart);
-    const end = parseISODate(addDays(weekStart, 6));
-    if (start.getMonth() === end.getMonth()) {
-        return `Semana del ${start.getDate()} al ${end.getDate()} de ${MONTH_SHORT[end.getMonth()]}`;
-    }
-    return `Semana del ${start.getDate()} de ${MONTH_SHORT[start.getMonth()]} al ${end.getDate()} de ${MONTH_SHORT[end.getMonth()]}`;
+    return `${formatDayMonth(weekStart)} – ${end.getDate()} de ${MONTH_NAMES[end.getMonth()]}`;
 };
 
 /** "Hoy, martes 10" / "Mañana, miércoles 11" / "Jueves 12". */
@@ -390,11 +379,14 @@ const sectionIcon = (category: string) =>
 
 function ShoppingView() {
     const {
-        weekStart, shoppingList, isLoadingShoppingList, isGeneratingList, serverPlans,
+        weekStart, shoppingList, shoppingRecipes, isLoadingShoppingList, isGeneratingList, serverPlans,
         generateList, fetchShoppingList, pullPlans, pullShoppingList, toggleItem,
-        addShoppingItem, editShoppingItem, removeShoppingItem,
+        addShoppingItem, editShoppingItem, removeShoppingItem, addRecipesToShopping, removeShoppingRecipe,
+        canGoBack, canGoForward, goToPreviousWeek, goToNextWeek, hasUnsavedChanges,
     } = usePlanner();
 
+    const [pickingRecipes, setPickingRecipes] = useState(false);
+    const [removingId, setRemovingId] = useState<number | null>(null);
     const [newItemName, setNewItemName] = useState('');
     const [expandedId, setExpandedId] = useState<number | null>(null);
     const [editValues, setEditValues] = useState({ ingredient_name: '', quantity: '' });
@@ -424,13 +416,55 @@ function ShoppingView() {
         if (shoppingList.length > 0) {
             const ok = await confirmAction({
                 title: 'Regenerar lista',
-                message: 'Se arma de nuevo a partir del plan de esta semana. Los ítems tachados se borran; lo que agregaste vos queda.',
+                message: 'Se arma de nuevo a partir del plan y de las recetas que sumaste. Los ítems tachados se borran; lo que agregaste vos queda.',
                 confirmText: 'Regenerar',
             });
             if (!ok) return;
         }
         try { await generateList(); }
         catch { notify('Error', 'No pudimos armar la lista.'); }
+    };
+
+    // Cambiar de semana descarta lo que no se guardó en Semana, y desde acá eso no se ve.
+    const changeWeek = async (go: () => void) => {
+        collapseAndSave();
+        if (hasUnsavedChanges) {
+            const ok = await confirmAction({
+                title: 'Cambios sin guardar',
+                message: 'Tenés cambios sin guardar en el plan. Si cambiás de semana, se pierden.',
+                confirmText: 'Cambiar igual',
+                destructive: true,
+            });
+            if (!ok) return;
+        }
+        go();
+    };
+
+    const handleAddRecipes = async (recipes: Recipe[], servings: number | null) => {
+        try {
+            await addRecipesToShopping(weekStart, recipes.map(r => ({
+                recipe: r.uuid!,
+                // La que no dice para cuántos es no se puede ajustar: va una vez.
+                ...(servings && r.servings ? { servings } : {}),
+            })));
+            setPickingRecipes(false);
+        } catch (e) {
+            notify('Error', getErrorMessage(e, 'No pudimos sumar las recetas.'));
+        }
+    };
+
+    const handleRemoveRecipe = async (added: ShoppingListRecipe) => {
+        const ok = await confirmAction({
+            title: 'Quitar de la lista',
+            message: `Sacamos "${added.recipe_detail.title}" y la lista se arma de nuevo con el plan y las demás recetas. Lo tachado y lo que agregaste vos queda.`,
+            confirmText: 'Quitar',
+            destructive: true,
+        });
+        if (!ok) return;
+        setRemovingId(added.id);
+        try { await removeShoppingRecipe(added.id); }
+        catch (e) { notify('Error', getErrorMessage(e, 'No pudimos quitar la receta.')); }
+        finally { setRemovingId(null); }
     };
 
     // El alta puede tardar (el backend le pregunta la góndola a la IA): un segundo toque no lo duplica.
@@ -497,6 +531,13 @@ function ShoppingView() {
                 onScrollBeginDrag={collapseAndSave}
                 refreshControl={<PullToRefresh onRefresh={() => Promise.all([pullShoppingList(), pullPlans()])} />}
             >
+                {/* Semana */}
+                <View className="flex-row items-center justify-between">
+                    <WeekArrow dir="left" disabled={!canGoBack} onPress={() => changeWeek(goToPreviousWeek)} />
+                    <Text className="text-base font-extrabold text-pizca-marron">{formatWeekRange(weekStart)}</Text>
+                    <WeekArrow dir="right" disabled={!canGoForward} onPress={() => changeWeek(goToNextWeek)} />
+                </View>
+
                 {/* Resumen */}
                 <View className="flex-row items-center gap-3.5 p-3.5 rounded-[20px] bg-white border border-pizca-linea">
                     {shoppingList.length ? <ProgressRing done={checkedCount} total={shoppingList.length} /> : (
@@ -505,11 +546,12 @@ function ShoppingView() {
                         </View>
                     )}
                     <View className="flex-1 gap-0.5">
-                        <Text className="text-[15px] font-extrabold text-pizca-marron">{formatWeekShort(weekStart)}</Text>
+                        <Text className="text-[15px] font-extrabold text-pizca-marron">{shoppingList.length ? 'Tu lista de la semana' : 'Lista de la semana'}</Text>
                         <Text className="text-[13px] text-pizca-texto2">
-                            {mealCount
-                                ? `Sale de ${mealCount === 1 ? 'la comida' : `las ${mealCount} comidas`} de tu plan`
-                                : 'Todavía no hay comidas en el plan'}
+                            {[
+                                mealCount ? `${mealCount} ${mealCount === 1 ? 'comida' : 'comidas'} en tu plan` : null,
+                                shoppingRecipes.length ? `${shoppingRecipes.length} ${shoppingRecipes.length === 1 ? 'receta sumada' : 'recetas sumadas'}` : null,
+                            ].filter(Boolean).join(' · ') || 'Todavía no hay comidas en el plan'}
                         </Text>
                     </View>
                     {shoppingList.length ? (
@@ -525,6 +567,41 @@ function ShoppingView() {
                     ) : null}
                 </View>
 
+                {/* Recetas sumadas sin planificar */}
+                {isLoadingShoppingList ? null : (
+                    <View className="flex-row flex-wrap gap-2">
+                        {shoppingRecipes.map(added => {
+                            const { title, servings: base } = added.recipe_detail;
+                            const amount = base ? `${added.servings} porc.` : added.servings > 1 ? `${added.servings} veces` : null;
+                            return (
+                                <View key={added.id} className="max-w-full h-11 flex-row items-center pl-3.5 rounded-full bg-pizca-crema">
+                                    <Text className="shrink text-[13px] font-extrabold text-pizca-marron" numberOfLines={1}>{title}</Text>
+                                    {amount ? <Text className="text-[13px] font-bold text-pizca-texto2"> · {amount}</Text> : null}
+                                    <TouchableOpacity
+                                        onPress={() => handleRemoveRecipe(added)}
+                                        disabled={removingId !== null}
+                                        className="w-11 h-11 items-center justify-center"
+                                        accessibilityRole="button"
+                                        accessibilityLabel={`Quitar ${title} de la lista`}
+                                    >
+                                        {removingId === added.id
+                                            ? <ActivityIndicator size="small" color="#3F3128" />
+                                            : <X size={16} color="#3F3128" strokeWidth={2.4} />}
+                                    </TouchableOpacity>
+                                </View>
+                            );
+                        })}
+                        <TouchableOpacity
+                            onPress={() => setPickingRecipes(true)}
+                            className="h-11 flex-row items-center gap-1.5 pl-3 pr-4 rounded-full border-[1.5px] border-pizca-linea bg-white"
+                            accessibilityRole="button"
+                        >
+                            <Plus size={18} color="#3F3128" strokeWidth={2.6} />
+                            <Text className="text-[13px] font-extrabold text-pizca-marron">Sumar recetas</Text>
+                        </TouchableOpacity>
+                    </View>
+                )}
+
                 {isLoadingShoppingList ? (
                     <View className="py-10 items-center"><ActivityIndicator size="large" color="#BE9F00" /></View>
                 ) : shoppingList.length === 0 ? (
@@ -532,9 +609,9 @@ function ShoppingView() {
                         <Image source={ILLUSTRATIONS.morron} style={{ width: 64, height: 68, marginBottom: 8 }} resizeMode="contain" />
                         <Text className="text-xl font-extrabold text-pizca-marron text-center">Tu lista está vacía</Text>
                         <Text className="text-[15px] text-pizca-texto2 text-center mb-3">
-                            Armala con los ingredientes de las comidas de la semana, o agregá cosas abajo.
+                            Armala con las comidas de tu plan, sumá recetas sueltas o agregá cosas abajo.
                         </Text>
-                        <Button title="Armar la lista" onPress={handleGenerate} loading={isGeneratingList} disabled={!mealCount} />
+                        <Button title="Armar la lista" onPress={handleGenerate} loading={isGeneratingList} disabled={!mealCount && !shoppingRecipes.length} />
                     </View>
                 ) : (
                     <View className="gap-3.5">
@@ -660,6 +737,8 @@ function ShoppingView() {
                     </View>
                 )}
             </ScrollView>
+
+            <RecipePickerModal visible={pickingRecipes} onClose={() => setPickingRecipes(false)} onSelectMany={handleAddRecipes} />
 
             {/* Agregar ítem */}
             <View className="absolute left-4 right-4 bottom-1 flex-row gap-2">

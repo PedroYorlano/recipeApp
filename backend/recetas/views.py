@@ -37,11 +37,14 @@ from .drafts import claim_draft, draft_key
 from .explore import MAX_PAGES, PAGE_SIZE, publish_missing, ranked_ids, save_copy, with_social
 from .models import (
     OTP_TTL, Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, MealPlan, PasswordResetOTP,
-    PendingRegistration, Recipe, ShoppingListItem, UserUsage,
+    PendingRegistration, Recipe, ShoppingListItem, ShoppingListRecipe, UserUsage,
 )
 from .net import FetchError, fetch_public
-from .serializers import CategorySerializer, MealPlanSerializer, RecipeSerializer, ShoppingListItemSerializer
-from .shopping import consolidate, format_quantity, learn_from_recipe, normalize_name, remember_user_choice, resolve_aisles
+from .serializers import (
+    AddShoppingRecipesSerializer, CategorySerializer, MealPlanSerializer, RecipeSerializer, ShoppingListItemSerializer,
+    ShoppingListRecipeSerializer,
+)
+from .shopping import add_recipes, learn_from_recipe, rebuild_list, remember_user_choice, resolve_aisles
 from .utils import (
     AIInputError, AIQuotaError, AIUnavailableError, build_recipes_summary, call_ideas, convert_audio_to_mp3,
     download_audio_from_url, extract_recipe_from_audio, extract_recipe_from_text, list_collection,
@@ -560,6 +563,11 @@ def parse_week_start(value):
         return today - timedelta(days=today.weekday())
 
 
+def shopping_items(user, week_start):
+    items = ShoppingListItem.objects.filter(user=user, week_start=week_start).order_by('category', 'ingredient_name')
+    return ShoppingListItemSerializer(items, many=True).data
+
+
 class MealPlanViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     serializer_class = MealPlanSerializer
@@ -580,39 +588,8 @@ class MealPlanViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def generate_shopping_list(self, request):
         start = parse_week_start(request.data.get('week_start'))
-        plans = (
-            MealPlan.objects
-            .filter(user=request.user, date__range=(start, start + timedelta(days=6)), recipe__isnull=False)
-            .select_related('recipe')
-            .prefetch_related('recipe__ingredients')
-        )
-        # Una receta planeada dos veces suma sus ingredientes dos veces.
-        items = consolidate(ing for plan in plans for ing in plan.recipe.ingredients.all())
-        # Antes de la transacción: puede llamar a Gemini con lo que no está en el caché.
-        aisles = resolve_aisles(request.user, [item['name'] for item in items])
-
-        # Regeneramos: se va lo armado desde el plan y lo tachado; lo agregado a mano y sin tachar queda.
-        with transaction.atomic():
-            week_items = ShoppingListItem.objects.filter(user=request.user, week_start=start)
-            checked = {
-                normalize_name(name)
-                for name in week_items.filter(is_checked=True).values_list('ingredient_name', flat=True)
-            }
-            week_items.filter(Q(is_manual=False) | Q(is_checked=True)).delete()
-            ShoppingListItem.objects.bulk_create(
-                ShoppingListItem(
-                    user=request.user,
-                    week_start=start,
-                    ingredient_name=item['name'],
-                    quantity=format_quantity(item['quantity'], item['unit']),
-                    category=aisles[item['name']],
-                )
-                for item in items
-                if normalize_name(item['name']) not in checked
-            )
-
-        all_items = ShoppingListItem.objects.filter(user=request.user, week_start=start).order_by('category', 'ingredient_name')
-        return Response(ShoppingListItemSerializer(all_items, many=True).data)
+        rebuild_list(request.user, start)
+        return Response(shopping_items(request.user, start))
 
 
 class ShoppingListItemViewSet(viewsets.ModelViewSet):
@@ -642,6 +619,56 @@ class ShoppingListItemViewSet(viewsets.ModelViewSet):
         # Si el usuario lo movió de góndola, la próxima vez ese ingrediente va directo ahí.
         if 'category' in serializer.validated_data:
             remember_user_choice(self.request.user, item.ingredient_name, item.category)
+
+
+class ShoppingListRecipeViewSet(viewsets.GenericViewSet):
+    """Recetas sumadas a las compras de una semana sin planificarlas."""
+    permission_classes = [IsAuthenticated]
+    serializer_class = ShoppingListRecipeSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        return ShoppingListRecipe.objects.filter(user=self.request.user).select_related('recipe')
+
+    def recipes_data(self, week_start):
+        return self.get_serializer(self.get_queryset().filter(week_start=week_start), many=True).data
+
+    def full_list(self, week_start, code=status.HTTP_200_OK):
+        return Response({
+            'items': shopping_items(self.request.user, week_start),
+            'recipes': self.recipes_data(week_start),
+        }, status=code)
+
+    def list(self, request):
+        try:
+            week_start = date.fromisoformat(request.query_params.get('week_start') or '')
+        except ValueError:
+            raise ValidationError({'week_start': 'Fecha inválida, se espera AAAA-MM-DD.'})
+        return Response(self.recipes_data(week_start))
+
+    def create(self, request):
+        serializer = AddShoppingRecipesSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        uuids = {entry['recipe'] for entry in data['recipes']}
+        recipes = {
+            r.uuid: r for r in Recipe.objects.filter(user=request.user, uuid__in=uuids).prefetch_related('ingredients')
+        }
+        if len(recipes) != len(uuids):
+            raise ValidationError({'recipes': 'Solo podés sumar tus propias recetas.'})
+        entries = [
+            (recipes[entry['recipe']], entry.get('servings') or recipes[entry['recipe']].servings or 1)
+            for entry in data['recipes']
+        ]
+        add_recipes(request.user, data['week_start'], entries)
+        return self.full_list(data['week_start'], status.HTTP_201_CREATED)
+
+    def destroy(self, request, pk=None):
+        added = self.get_object()
+        added.delete()
+        # Lo tachado queda: si no, al quitar otra receta volvería a aparecer lo que ya se compró.
+        rebuild_list(request.user, added.week_start, keep_checked=True)
+        return self.full_list(added.week_start)
 
 
 # ---------------------------------------------------------------------------

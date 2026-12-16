@@ -21,10 +21,10 @@ from .explore import spread_authors
 from .images import InvalidImage, image_from_base64, image_from_url, process_image
 from .models import (
     Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, IngredientAisle, MealPlan, PasswordResetOTP, PendingRegistration, Recipe,
-    ShoppingListItem, Step, UserIngredientAisle, UserUsage,
+    ShoppingListItem, ShoppingListRecipe, Step, UserIngredientAisle, UserUsage,
 )
 from .net import FetchError, fetch_public
-from .shopping import consolidate, format_quantity, learn_from_recipe, normalize_name, resolve_aisles
+from .shopping import consolidate, format_quantity, learn_from_recipe, normalize_name, parse_quantity, resolve_aisles
 from .units import preferred_unit
 from . import utils as ai
 
@@ -382,6 +382,120 @@ class ShoppingConsolidationTests(TestCase):
         client = APIClient()
         client.force_authenticate(user)
         self.assertEqual(client.get('/api/shopping/?week_start=ayer').status_code, 400)
+
+
+class ShoppingRecipesTests(TestCase):
+    """Recetas sumadas a las compras de una semana sin planificarlas."""
+
+    WEEK = '2026-12-28'
+
+    def setUp(self):
+        patcher = mock.patch('recetas.shopping.classify_ingredients', return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.user = User.objects.create_user('nora', 'nora@example.com', 'contraseña-segura')
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def recipe(self, title, servings, *ingredients, user=None):
+        recipe = Recipe.objects.create(user=user or self.user, title=title, servings=servings)
+        for name, qty, unit in ingredients:
+            Ingredient.objects.create(recipe=recipe, name=name, quantity=None if qty is None else Decimal(qty), unit=unit)
+        return recipe
+
+    def add(self, *entries, status=201):
+        recipes = [{'recipe': str(r.uuid), **({'servings': s} if s else {})} for r, s in entries]
+        r = self.client.post('/api/shopping-recipes/', {'week_start': self.WEEK, 'recipes': recipes}, format='json')
+        self.assertEqual(r.status_code, status, r.content)
+        return r.data
+
+    def regenerate(self):
+        return self.client.post('/api/planner/generate_shopping_list/', {'week_start': self.WEEK}, format='json').data
+
+    @staticmethod
+    def pairs(items):
+        return sorted((i['ingredient_name'], i['quantity']) for i in items)
+
+    def test_varias_recetas_escaladas(self):
+        pan = self.recipe('Pan', 4, ('Harina', '500', 'g'), ('Sal', None, 'a gusto'))
+        torta = self.recipe('Torta', None, ('harina', '1', 'kg'), ('Leche', '0.5', 'taza'), ('Sal', None, ''))
+        data = self.add((pan, 8), (torta, None))
+        self.assertEqual(self.pairs(data['items']), [('Harina', '2 kg'), ('Leche', '1/2 taza'), ('Sal', 'a gusto')])
+        self.assertEqual([(x['recipe_detail']['title'], x['servings']) for x in data['recipes']], [('Pan', 8), ('Torta', 1)])
+        self.assertFalse(MealPlan.objects.exists())
+        # Regenerar las vuelve a contar y da lo mismo.
+        self.assertEqual(self.pairs(self.regenerate()), self.pairs(data['items']))
+
+    def test_unidades_que_no_se_pueden_sumar_van_aparte(self):
+        data = self.add((self.recipe('A', 1, ('Leche', '1', 'taza')), None), (self.recipe('B', 1, ('Leche', '200', 'ml')), None))
+        self.assertEqual(self.pairs(data['items']), [('Leche', '1 taza'), ('Leche', '200 ml')])
+        self.assertEqual(self.pairs(self.regenerate()), self.pairs(data['items']))
+
+    def test_no_toca_lo_tachado_ni_lo_escrito_a_mano(self):
+        pan = self.recipe('Pan', 1, ('Harina', '500', 'g'), ('Sal', None, ''))
+        for item in self.add((pan, None))['items']:
+            self.client.patch(f"/api/shopping/{item['id']}/", {'is_checked': True}, format='json')
+        self.client.post('/api/shopping/', {'week_start': self.WEEK, 'ingredient_name': 'Harina', 'quantity': '1 kg'}, format='json')
+        data = self.add((pan, None))
+        self.assertEqual(
+            sorted((i['ingredient_name'], i['quantity'], i['is_checked'], i['is_manual']) for i in data['items']),
+            [('Harina', '1 kg', False, True), ('Harina', '500 g', False, False), ('Harina', '500 g', True, False), ('Sal', '', True, False)],
+        )
+        # Todavía falta harina: regenerar no la da por comprada. La sal sí.
+        self.assertEqual(self.pairs(self.regenerate()), [('Harina', '1 kg'), ('Harina', '1000 g')])
+
+    def test_respeta_la_cantidad_editada(self):
+        pan = self.recipe('Pan', 1, ('Harina', '500', 'g'))
+        item = self.add((pan, None))['items'][0]
+        self.client.patch(f"/api/shopping/{item['id']}/", {'quantity': '300 g'}, format='json')
+        self.assertEqual(self.pairs(self.add((pan, None))['items']), [('Harina', '800 g')])
+
+    def test_repetida_suma_porciones(self):
+        pan = self.recipe('Pan', 2, ('Huevo', '1', ''))
+        self.add((pan, None))
+        data = self.add((pan, 4), (pan, 2))
+        self.assertEqual(self.pairs(data['items']), [('Huevo', '4')])
+        self.assertEqual([x['servings'] for x in data['recipes']], [8])
+
+    def test_quitar_rearma_con_el_plan_y_las_otras(self):
+        pan, sopa = self.recipe('Pan', 1, ('Harina', '500', 'g')), self.recipe('Sopa', 1, ('Zapallo', '1', ''))
+        MealPlan.objects.create(user=self.user, date='2026-12-31', meal_type='dinner', recipe=sopa)
+        first = self.add((pan, None), (sopa, None))['recipes'][0]
+        r = self.client.delete(f"/api/shopping-recipes/{first['id']}/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.pairs(r.data['items']), [('Zapallo', '2')])
+        self.assertEqual([x['recipe_detail']['title'] for x in r.data['recipes']], ['Sopa'])
+
+    def test_quitar_dos_no_trae_de_vuelta_lo_comprado(self):
+        data = self.add(*((self.recipe(t, 1, ('Papa', '1', 'kg')), None) for t in 'ABC'))
+        self.client.patch(f"/api/shopping/{data['items'][0]['id']}/", {'is_checked': True}, format='json')
+        for added in data['recipes'][:2]:
+            items = self.client.delete(f"/api/shopping-recipes/{added['id']}/").data['items']
+            self.assertEqual([(i['ingredient_name'], i['is_checked']) for i in items], [('Papa', True)])
+
+    def test_receta_ajena_no_guarda_nada(self):
+        other = User.objects.create_user('otra', 'otra@example.com', 'contraseña-segura')
+        ajena = self.recipe('Ajena', 1, ('Pan', '1', ''), user=other)
+        self.add((self.recipe('Mía', 1, ('Pan', '1', '')), None), (ajena, None), status=400)
+        self.assertFalse(ShoppingListItem.objects.exists() or ShoppingListRecipe.objects.exists())
+        row = ShoppingListRecipe.objects.create(user=other, week_start=self.WEEK, recipe=ajena, servings=1)
+        self.assertEqual(self.client.delete(f'/api/shopping-recipes/{row.pk}/').status_code, 404)
+        self.assertEqual(self.client.get(f'/api/shopping-recipes/?week_start={self.WEEK}').data, [])
+
+    def test_pedidos_invalidos(self):
+        pan = self.recipe('Pan', 1)
+        for body in (
+            {}, {'week_start': self.WEEK, 'recipes': []}, {'week_start': 'ayer', 'recipes': [{'recipe': str(pan.uuid)}]},
+            {'week_start': self.WEEK, 'recipes': [{'recipe': 'x'}]},
+            {'week_start': self.WEEK, 'recipes': [{'recipe': str(pan.uuid), 'servings': 0}]},
+        ):
+            self.assertEqual(self.client.post('/api/shopping-recipes/', body, format='json').status_code, 400, body)
+        self.assertEqual(self.client.get('/api/shopping-recipes/').status_code, 400)
+
+    def test_parse_quantity_es_la_vuelta_de_format_quantity(self):
+        for text in ('200 g', '1,5 kg', '1 1/2 taza', '1/4 cdita', '3', '2 lata grande', 'a gusto', ''):
+            self.assertEqual(format_quantity(*parse_quantity(text)), text)
+        self.assertEqual(parse_quantity('1.000 g')[0], None)
 
 
 class PreferredUnitTests(TestCase):

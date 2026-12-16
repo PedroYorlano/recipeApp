@@ -29,3 +29,19 @@ export const getCurrentMonday = (): string => {
     const diff = day === 0 ? -6 : 1 - day;
     return addDays(toISODate(today), diff);
 };
+
+const MONTH_SHORT = ['ene.', 'feb.', 'mar.', 'abr.', 'may.', 'jun.', 'jul.', 'ago.', 'sep.', 'oct.', 'nov.', 'dic.'];
+
+/** "29 de dic." */
+export const formatDayMonth = (iso: string): string => {
+    const d = parseISODate(iso);
+    return `${d.getDate()} de ${MONTH_SHORT[d.getMonth()]}`;
+};
+
+/** "del 9 al 15 de nov." / "del 28 de dic. al 3 de ene." */
+export const formatWeekSpan = (weekStart: string): string => {
+    const start = parseISODate(weekStart);
+    const weekEnd = addDays(weekStart, 6);
+    const sameMonth = start.getMonth() === parseISODate(weekEnd).getMonth();
+    return `del ${sameMonth ? start.getDate() : formatDayMonth(weekStart)} al ${formatDayMonth(weekEnd)}`;
+};

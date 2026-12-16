@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { AppState } from 'react-native';
 import { API_BASE } from '../constants';
-import { Category, ExplorePage, IdeasResponse, MealPlan, Recipe, ShoppingListItem, User } from '../types';
+import { Category, ExplorePage, IdeasResponse, MealPlan, Recipe, ShoppingListItem, ShoppingListRecipe, ShoppingRecipeEntry, User } from '../types';
 
 // --- Errores ---
 
@@ -352,6 +352,18 @@ export const updateShoppingItem = (id: number, data: Partial<ShoppingListItem>) 
     request<ShoppingListItem>(`/shopping/${id}/`, { method: 'PATCH', body: data });
 
 export const deleteShoppingItem = (id: number) => request<void>(`/shopping/${id}/`, { method: 'DELETE' });
+
+interface FullShoppingList { items: ShoppingListItem[]; recipes: ShoppingListRecipe[] }
+
+export const getShoppingRecipes = (weekStart: string) =>
+    request<ShoppingListRecipe[]>(`/shopping-recipes/?week_start=${weekStart}`);
+
+export const addShoppingRecipes = (weekStart: string, recipes: ShoppingRecipeEntry[]) =>
+    request<FullShoppingList>('/shopping-recipes/', { method: 'POST', body: { week_start: weekStart, recipes } });
+
+/** La quita y rearma la lista de esa semana. */
+export const removeShoppingRecipe = (id: number) =>
+    request<FullShoppingList>(`/shopping-recipes/${id}/`, { method: 'DELETE' });
 
 // --- Ideas (chat IA) ---
 

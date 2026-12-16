@@ -87,6 +87,21 @@ export interface ShoppingListItem {
   is_manual: boolean;
 }
 
+/** Receta sumada a las compras de una semana sin planificarla. */
+export interface ShoppingListRecipe {
+  id: number;
+  week_start: string;
+  /** Si la receta no dice para cuántos es, cuántas veces se hace. */
+  servings: number;
+  recipe_detail: { uuid: string; title: string; image: string | null; prep_time: number | null; servings: number | null };
+}
+
+/** Sin `servings`: las porciones que dice la receta. */
+export interface ShoppingRecipeEntry {
+  recipe: string;
+  servings?: number;
+}
+
 export interface IdeaSuggestion {
   uuid: string;
   title: string;

@@ -1,5 +1,5 @@
 import React, { createContext, useState, useEffect, useContext, useCallback, useMemo, useRef } from 'react';
-import { MealPlan, ShoppingListItem, Recipe } from '../types';
+import { MealPlan, ShoppingListItem, ShoppingListRecipe, ShoppingRecipeEntry, Recipe } from '../types';
 import { useApp } from './AppContext';
 import { getRecipeImage } from '../utils';
 import { addWeeks, getCurrentMonday } from '../utils/dates';
@@ -9,6 +9,9 @@ import {
     deleteMealPlan,
     generateShoppingList as generateShoppingListService,
     getShoppingList,
+    getShoppingRecipes,
+    addShoppingRecipes as addShoppingRecipesService,
+    removeShoppingRecipe as removeShoppingRecipeService,
     toggleShoppingItem as toggleShoppingItemService,
     createShoppingItem as createShoppingItemService,
     updateShoppingItem as updateShoppingItemService,
@@ -40,6 +43,8 @@ interface PlannerContextType {
 
     // Shopping
     shoppingList: ShoppingListItem[];
+    /** Recetas sumadas a las compras de la semana sin planificarlas. */
+    shoppingRecipes: ShoppingListRecipe[];
     isLoadingShoppingList: boolean;
     isGeneratingList: boolean;
 
@@ -62,6 +67,9 @@ interface PlannerContextType {
     addShoppingItem: (name: string, quantity?: string, category?: string) => Promise<void>;
     editShoppingItem: (id: number, data: Partial<ShoppingListItem>) => Promise<void>;
     removeShoppingItem: (id: number) => Promise<void>;
+    /** Suma recetas a la lista de una semana, que puede no ser la que se está viendo. */
+    addRecipesToShopping: (week: string, recipes: ShoppingRecipeEntry[]) => Promise<void>;
+    removeShoppingRecipe: (id: number) => Promise<void>;
 
     // Helpers
     getMergedPlanForSlot: (date: string, mealType: string) => MealPlan | DraftSlot | undefined;
@@ -87,6 +95,7 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
     const [isSaving, setIsSaving] = useState(false);
 
     const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>([]);
+    const [shoppingRecipes, setShoppingRecipes] = useState<ShoppingListRecipe[]>([]);
     const [isLoadingShoppingList, setIsLoadingShoppingList] = useState(false);
     const [isGeneratingList, setIsGeneratingList] = useState(false);
 
@@ -100,6 +109,8 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
     // Las respuestas de un pedido viejo (otra semana, o anterior a guardar) se descartan.
     const plansRequestRef = useRef(0);
     const shoppingRequestRef = useRef(0);
+    const weekStartRef = useRef(weekStart);
+    weekStartRef.current = weekStart;
 
     const fetchPlans = useCallback(async () => {
         const requestId = ++plansRequestRef.current;
@@ -144,6 +155,7 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
             setDraftSlots({});
             setRemovedIds(new Set());
             setShoppingList([]);
+            setShoppingRecipes([]);
             setWeekStart(getCurrentMonday());
         }
     }, [isAuthenticated, fetchPlans]);
@@ -272,10 +284,14 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
         const requestId = ++shoppingRequestRef.current;
         setIsLoadingShoppingList(true);
         try {
-            const data = await getShoppingList(weekStart);
-            if (requestId === shoppingRequestRef.current) setShoppingList(data);
+            const [items, recipes] = await Promise.all([getShoppingList(weekStart), getShoppingRecipes(weekStart)]);
+            if (requestId !== shoppingRequestRef.current) return;
+            setShoppingList(items);
+            setShoppingRecipes(recipes);
         } catch {
-            if (requestId === shoppingRequestRef.current) setShoppingList([]);
+            if (requestId !== shoppingRequestRef.current) return;
+            setShoppingList([]);
+            setShoppingRecipes([]);
         } finally {
             if (requestId === shoppingRequestRef.current) setIsLoadingShoppingList(false);
         }
@@ -284,8 +300,10 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
     const pullShoppingList = useCallback(async () => {
         const requestId = ++shoppingRequestRef.current;
         try {
-            const data = await getShoppingList(weekStart);
-            if (requestId === shoppingRequestRef.current) setShoppingList(data);
+            const [items, recipes] = await Promise.all([getShoppingList(weekStart), getShoppingRecipes(weekStart)]);
+            if (requestId !== shoppingRequestRef.current) return;
+            setShoppingList(items);
+            setShoppingRecipes(recipes);
         } finally {
             if (requestId === shoppingRequestRef.current) setIsLoadingShoppingList(false);
         }
@@ -335,22 +353,40 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
         setShoppingList(prev => prev.filter(item => item.id !== id));
     }, []);
 
+    /** La respuesta trae la lista entera: reemplaza a lo que se ve, salvo que sea de otra semana. */
+    const applyFullList = useCallback((week: string, data: { items: ShoppingListItem[]; recipes: ShoppingListRecipe[] }) => {
+        if (week !== weekStartRef.current) return;
+        ++shoppingRequestRef.current; // una carga en curso ya quedó vieja
+        setIsLoadingShoppingList(false);
+        setShoppingList(data.items);
+        setShoppingRecipes(data.recipes);
+    }, []);
+
+    const addRecipesToShopping = useCallback(async (week: string, recipes: ShoppingRecipeEntry[]) => {
+        applyFullList(week, await addShoppingRecipesService(week, recipes));
+    }, [applyFullList]);
+
+    const removeShoppingRecipe = useCallback(async (id: number) => {
+        applyFullList(weekStart, await removeShoppingRecipeService(id));
+    }, [applyFullList, weekStart]);
+
     const value = useMemo<PlannerContextType>(() => ({
         weekStart, serverPlans, draftSlots, removedIds,
         hasUnsavedChanges, isLoadingPlans, isSaving,
-        shoppingList, isLoadingShoppingList, isGeneratingList,
+        shoppingList, shoppingRecipes, isLoadingShoppingList, isGeneratingList,
         canGoBack, canGoForward, goToPreviousWeek, goToNextWeek,
         assignRecipe, removeFromPlan, savePlan, discardChanges,
         generateList, fetchShoppingList: fetchShoppingListFn,
         toggleItem, addShoppingItem, editShoppingItem, removeShoppingItem,
+        addRecipesToShopping, removeShoppingRecipe,
         getMergedPlanForSlot, getPlansForDate, refreshPlans: fetchPlans,
         pullPlans, pullShoppingList,
     }), [
         weekStart, serverPlans, draftSlots, removedIds, hasUnsavedChanges, isLoadingPlans, isSaving,
-        shoppingList, isLoadingShoppingList, isGeneratingList, canGoBack, canGoForward,
+        shoppingList, shoppingRecipes, isLoadingShoppingList, isGeneratingList, canGoBack, canGoForward,
         goToPreviousWeek, goToNextWeek, assignRecipe, removeFromPlan, savePlan, discardChanges,
         generateList, fetchShoppingListFn, toggleItem, addShoppingItem, editShoppingItem,
-        removeShoppingItem, getMergedPlanForSlot, getPlansForDate, fetchPlans,
+        removeShoppingItem, addRecipesToShopping, removeShoppingRecipe, getMergedPlanForSlot, getPlansForDate, fetchPlans,
         pullPlans, pullShoppingList,
     ]);
 

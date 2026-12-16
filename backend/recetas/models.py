@@ -237,6 +237,23 @@ class ShoppingListItem(models.Model):
         qty = self.quantity if self.quantity is not None else ''
         return f"{qty} {self.category} {self.ingredient_name}".strip()
 
+
+class ShoppingListRecipe(models.Model):
+    """Receta sumada a las compras de una semana sin planificarla. Al regenerar la lista se vuelve a contar."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='shopping_recipes')
+    week_start = models.DateField()
+    recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE, related_name='in_shopping_lists')
+    # Si la receta no dice para cuántos es, cuenta como de 1: acá queda cuántas veces se hace.
+    servings = models.PositiveIntegerField()
+
+    class Meta:
+        unique_together = ('user', 'week_start', 'recipe')
+        ordering = ['id']
+
+    def __str__(self):
+        return f"{self.user.username} - {self.week_start} - {self.recipe.title}"
+
+
 class IngredientAisle(models.Model):
     """
     Caché global de en qué góndola va cada ingrediente (lo decide Gemini una sola vez).

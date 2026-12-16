@@ -21,7 +21,7 @@ from oauth2_provider import urls as oauth2_urls
 from recetas.oauth import IntrospectTokenView, LoginView
 from rest_framework.routers import DefaultRouter
 from recetas.views import (
-    RecipeViewSet, CategoryViewSet, MealPlanViewSet, ShoppingListItemViewSet,
+    RecipeViewSet, CategoryViewSet, MealPlanViewSet, ShoppingListItemViewSet, ShoppingListRecipeViewSet,
     import_collection_item_view, import_recipe_view, import_recipe_from_file_view, import_recipe_from_text_view,
     list_collection_view,
     import_recipe_from_web_view, SharedRecipeView, SaveSharedRecipeView, ExploreView, ExploreSeenView, RegisterView, RegisterVerifyView,
@@ -39,6 +39,7 @@ router.register(r'recetas', RecipeViewSet, basename='receta')
 router.register(r'categorias', CategoryViewSet, basename='categoria')
 router.register(r'planner', MealPlanViewSet, basename='mealplan')
 router.register(r'shopping', ShoppingListItemViewSet, basename='shoppinglistitem')
+router.register(r'shopping-recipes', ShoppingListRecipeViewSet, basename='shoppinglistrecipe')
 
 oauth_patterns = (oauth2_urls.base_urlpatterns, oauth2_urls.app_name)
 

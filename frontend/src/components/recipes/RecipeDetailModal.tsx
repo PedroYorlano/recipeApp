@@ -7,13 +7,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { formatQuantity, scaleQuantity, getRecipeImage } from '../../utils';
 import { toGrams } from '../../utils/units';
 import { useApp } from '../../context/AppContext';
-import { Share as ShareIcon, Pencil, Trash2, X, Plus, Minus, ExternalLink, Heart, Users, ArrowLeft, Play, ChevronRight, Check, CalendarPlus, Compass } from 'lucide-react-native';
+import { Share as ShareIcon, Pencil, Trash2, X, Plus, Minus, ExternalLink, Heart, Users, ArrowLeft, Play, ChevronRight, Check, ShoppingBasket, Compass } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RecipeCover } from '../brand/RecipeCover';
 import { ICONS } from '../../constants/brand';
 import { Button } from '../ui/Button';
 import { PullToRefresh } from '../ui/PullToRefresh';
-import { AddToWeekSheet } from '../planner/AddToWeekSheet';
+import { AddToShoppingSheet } from '../planner/AddToShoppingSheet';
 import { CookingModeModal, CookingIngredient } from './CookingModeModal';
 import { detectTimers } from '../../utils/cooking';
 import { notify, confirmAction, getErrorMessage, closeDialogOr } from '../../utils/dialogs';
@@ -37,7 +37,8 @@ interface Props {
 /** Modal de detalle de una receta propia (con favoritos, compartir, editar y borrar). */
 export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }: Props) => {
   const { toggleFavorite, markRecipePublic, patchRecipe } = useApp();
-  const [addingToWeek, setAddingToWeek] = useState(false);
+  const [addingToShopping, setAddingToShopping] = useState(false);
+  const [shoppingServings, setShoppingServings] = useState(1);
   const [publishing, setPublishing] = useState(false);
 
   if (!recipe) return null;
@@ -113,16 +114,22 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
         footer={
           <ExploreStatus recipe={recipe} onPublish={() => setPublishing(true)} onUnpublish={handleUnpublish} />
         }
-        bottomBar={
+        bottomBar={servings => (
           <Button
             variant="cook"
-            title="Agregar a la semana"
-            icon={<CalendarPlus size={20} color="#FFFFFF" strokeWidth={2.2} />}
-            onPress={() => setAddingToWeek(true)}
+            title="Agregar a compras"
+            icon={<ShoppingBasket size={20} color="#FFFFFF" strokeWidth={2.2} />}
+            disabled={!recipe.ingredients?.length}
+            onPress={() => { setShoppingServings(servings); setAddingToShopping(true); }}
           />
-        }
+        )}
       />
-      <AddToWeekSheet visible={addingToWeek} recipe={recipe} onClose={() => setAddingToWeek(false)} />
+      <AddToShoppingSheet
+        visible={addingToShopping}
+        recipe={recipe}
+        initialServings={shoppingServings}
+        onClose={() => setAddingToShopping(false)}
+      />
       <PublishSheet
         visible={publishing}
         recipe={recipe}
@@ -203,8 +210,8 @@ interface ViewProps {
   backIcon?: 'close' | 'back';
   actions?: React.ReactNode;
   footer?: React.ReactNode;
-  /** Acción fija abajo de todo (ej. "Agregar a la semana"). */
-  bottomBar?: React.ReactNode;
+  /** Acción fija abajo de todo (ej. "Agregar a compras"). Puede recibir las porciones elegidas. */
+  bottomBar?: React.ReactNode | ((servings: number) => React.ReactNode);
   /**
    * Barra de marca arriba (página pública sin sesión). Si está, la portada va
    * recuadrada debajo y no se muestran los botones flotantes.
@@ -507,7 +514,7 @@ export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, 
           className="px-5 pt-3.5 bg-pizca-fondo border-t border-pizca-linea"
           style={{ paddingBottom: Math.max(insets.bottom, 14) + 14 }}
         >
-          <View className="w-full max-w-3xl mx-auto">{bottomBar}</View>
+          <View className="w-full max-w-3xl mx-auto">{typeof bottomBar === 'function' ? bottomBar(currentServings) : bottomBar}</View>
         </View>
       ) : null}
 

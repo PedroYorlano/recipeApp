@@ -10,7 +10,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from .images import InvalidImage, image_from_base64, image_from_url
-from .models import Category, Favorite, Ingredient, MealPlan, Recipe, ShoppingListItem, Step, UserUsage
+from .models import Category, Favorite, Ingredient, MealPlan, Recipe, ShoppingListItem, ShoppingListRecipe, Step, UserUsage
 from .units import preferred_unit
 
 
@@ -349,3 +349,25 @@ class ShoppingListItemSerializer(serializers.ModelSerializer):
         model = ShoppingListItem
         fields = ['id', 'week_start', 'ingredient_name', 'quantity', 'category', 'is_checked', 'is_manual']
         read_only_fields = ['is_manual']
+
+
+class ShoppingListRecipeSerializer(serializers.ModelSerializer):
+    recipe_detail = MealPlanRecipeSerializer(source='recipe', read_only=True)
+
+    class Meta:
+        model = ShoppingListRecipe
+        fields = ['id', 'week_start', 'servings', 'recipe_detail']
+
+
+class ShoppingRecipeEntrySerializer(serializers.Serializer):
+    recipe = serializers.UUIDField()
+    # Sin porciones: las que dice la receta.
+    servings = serializers.IntegerField(min_value=1, max_value=100, required=False)
+
+
+class AddShoppingRecipesSerializer(serializers.Serializer):
+    week_start = serializers.DateField()
+    recipes = ShoppingRecipeEntrySerializer(many=True, allow_empty=False, max_length=30)
+
+    def validate_week_start(self, value):
+        return value - timedelta(days=value.weekday())

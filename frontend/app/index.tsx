@@ -116,7 +116,7 @@ export default function LandingPage() {
                   </View>
                 </View>
                 <View className="h-11 rounded-[14px] bg-pizca-albahaca items-center justify-center">
-                  <Text className="text-sm font-extrabold text-white">Agregar a la semana</Text>
+                  <Text className="text-sm font-extrabold text-white">Agregar a compras</Text>
                 </View>
               </View>
             </View>
