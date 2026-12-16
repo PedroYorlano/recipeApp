@@ -21,6 +21,7 @@ from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
+from django.utils.dateparse import parse_datetime
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
@@ -32,16 +33,21 @@ from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from .drafts import claim_draft, draft_key
+from .explore import MAX_PAGES, PAGE_SIZE, publish_missing, ranked_ids, save_copy, with_social
 from .models import (
-    OTP_TTL, Category, Favorite, GlobalUsage, Ingredient, MealPlan, PasswordResetOTP,
-    PendingRegistration, Recipe, ShoppingListItem, UserUsage,
+    OTP_TTL, Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, MealPlan, PasswordResetOTP,
+    PendingRegistration, Recipe, ShoppingListItem, ShoppingListRecipe, UserUsage,
 )
 from .net import FetchError, fetch_public
-from .serializers import CategorySerializer, MealPlanSerializer, RecipeSerializer, ShoppingListItemSerializer
-from .shopping import consolidate, format_quantity, learn_from_recipe, normalize_name, remember_user_choice, resolve_aisles
+from .serializers import (
+    AddShoppingRecipesSerializer, CategorySerializer, MealPlanSerializer, RecipeSerializer, ShoppingListItemSerializer,
+    ShoppingListRecipeSerializer,
+)
+from .shopping import add_recipes, learn_from_recipe, rebuild_list, remember_user_choice, resolve_aisles
 from .utils import (
-    AIInputError, build_recipes_summary, call_ideas, convert_audio_to_mp3,
-    download_audio_from_url, extract_recipe_from_audio, extract_recipe_from_text,
+    AIInputError, AIQuotaError, AIUnavailableError, build_recipes_summary, call_ideas, convert_audio_to_mp3,
+    download_audio_from_url, extract_recipe_from_audio, extract_recipe_from_text, list_collection,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,53 +79,102 @@ def error(message, code=status.HTTP_400_BAD_REQUEST):
 # Límites de uso de la IA
 # ---------------------------------------------------------------------------
 
-def check_usage_limits(user):
+SYSTEM_LIMIT_MESSAGE = "Se alcanzó el límite diario de importaciones del sistema. ¡Intentá mañana!"
+SATURATED_MESSAGE = 'La IA está saturada, probá en unos minutos.'
+
+
+def reserve_usage(user):
     """
-    Verifica los límites antes de llamar a Gemini: por usuario y por día, y global por día.
-    Devuelve el mensaje de error, o None si se puede seguir.
+    Reserva una importación del cupo diario del usuario ANTES de llamar a Gemini: un intento
+    que falla después de llamar a la IA igual se pagó, así que cuenta. Se devuelve con
+    refund_import() solo si Gemini no llegó a cobrar (el video no bajó, Google saturado, sin cupo).
+    El cupo global lo descuenta generate_json por cada llamada real.
+    Devuelve (usage, None) o (None, mensaje de error).
     """
     max_per_user = settings.PIZCA_MAX_IMPORTS_PER_USER_PER_DAY
     usage, _ = UserUsage.objects.get_or_create(user=user)
-    if not usage.can_import(max_per_user):
-        return f"Alcanzaste tu límite de {max_per_user} importaciones por día. ¡Mañana podés seguir!"
     if not GlobalUsage.get_today().can_request(settings.PIZCA_MAX_GEMINI_REQUESTS_PER_DAY):
-        return "Se alcanzó el límite diario de importaciones del sistema. ¡Intentá mañana!"
-    return None
+        return None, SYSTEM_LIMIT_MESSAGE
+    if not usage.try_reserve_import(max_per_user):
+        return None, f"Alcanzaste tu límite de {max_per_user} importaciones por día. ¡Mañana podés seguir!"
+    return usage, None
 
 
-def record_usage(user):
-    """Registra una llamada exitosa en ambos contadores."""
-    usage, _ = UserUsage.objects.get_or_create(user=user)
-    usage.record_import()
-    GlobalUsage.get_today().record_request()
-
-
-def run_ai_import(request, extract, failure_message, failure_status=status.HTTP_500_INTERNAL_SERVER_ERROR):
+def _ai_import(request, extract, failure_message, failure_status=status.HTTP_500_INTERNAL_SERVER_ERROR):
     """
     Lo común a todas las importaciones: límites, errores y registro de uso.
     `extract()` devuelve el dict de la receta o None; puede tirar AIInputError/FetchError
-    con un mensaje para el usuario.
+    con un mensaje para el usuario, o AIUnavailableError si Gemini está saturado (503).
+    Devuelve (receta, None) o (None, Response de error).
     """
-    limit_msg = check_usage_limits(request.user)
+    usage, limit_msg = reserve_usage(request.user)
     if limit_msg:
-        return error(limit_msg, status.HTTP_429_TOO_MANY_REQUESTS)
+        return None, Response({'error': limit_msg, 'limit': 'daily'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
     try:
         recipe = extract()
     except (AIInputError, FetchError) as e:
-        return error(str(e))
+        # Fallan antes de llegar a Gemini (el video no baja, el audio no se lee, la página no responde).
+        usage.refund_import()
+        return None, error(str(e))
+    except AIQuotaError:
+        usage.refund_import()
+        return None, Response({'error': SYSTEM_LIMIT_MESSAGE, 'limit': 'daily'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+    except AIUnavailableError:
+        usage.refund_import()
+        logger.warning('Importación fallida: Gemini saturado', exc_info=True)
+        return None, error(SATURATED_MESSAGE, status.HTTP_503_SERVICE_UNAVAILABLE)
     except Exception:
         logger.exception('Falló una importación con IA')
-        return error('Algo falló al armar la receta. Probá de nuevo en un rato.', status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return None, error('Algo falló al armar la receta. Probá de nuevo en un rato.', status.HTTP_500_INTERNAL_SERVER_ERROR)
     if not recipe:
-        return error(failure_message, failure_status)
-    learn_from_recipe(recipe)
-    record_usage(request.user)
+        # La IA ya se llamó (y se pagó): el intento cuenta igual.
+        return None, error(failure_message, failure_status)
+    learn_from_recipe(request.user, recipe)
+    return recipe, None
+
+
+def run_ai_import(request, key, extract, failure_message, failure_status=status.HTTP_500_INTERNAL_SERVER_ERROR):
+    """
+    Importación que devuelve un borrador para que el usuario lo revise antes de guardar.
+    `key` (draft_key) identifica lo importado: repetir el pedido recupera el borrador sin pagar otra vez.
+    """
+    draft, is_owner = claim_draft(request.user, key)
+    if draft is None:
+        return error('Seguimos armando la receta. Probá de nuevo en un minuto.', status.HTTP_503_SERVICE_UNAVAILABLE)
+    if not is_owner:
+        return Response({'message': 'Receta importada', 'recipe': draft.recipe}, status=status.HTTP_201_CREATED)
+
+    recipe = None
+    try:
+        recipe, failure = _ai_import(request, extract, failure_message, failure_status)
+        if failure:
+            return failure
+        ImportDraft.objects.filter(pk=draft.pk).update(recipe=recipe)
+    finally:
+        if not recipe:
+            # Falló: el próximo intento arranca de cero.
+            ImportDraft.objects.filter(pk=draft.pk).delete()
     return Response({'message': 'Receta importada', 'recipe': recipe}, status=status.HTTP_201_CREATED)
 
 
 def is_allowed_video_url(url):
     host = (urlparse(url).hostname or '').lower()
     return any(host == d or host.endswith('.' + d) for d in ALLOWED_VIDEO_DOMAINS)
+
+
+VIDEO_FAILURE = 'No pudimos sacar una receta de este video.'
+
+
+def extract_from_video(url):
+    workdir, audio_path, description, thumbnail = download_audio_from_url(url)
+    try:
+        if not audio_path:
+            raise AIInputError(
+                'No pudimos bajar el video. Revisá que sea público y que no dure más de 20 minutos.'
+            )
+        return extract_recipe_from_audio(audio_path, description, thumbnail)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -134,17 +189,9 @@ class RecipeViewSet(viewsets.ModelViewSet):
     search_fields = ['title', 'description', 'ingredients__name']
 
     def get_queryset(self):
-        user = self.request.user
-        favorite_count = (
-            Favorite.objects.filter(recipe=OuterRef('pk'))
-            .values('recipe').annotate(n=Count('pk')).values('n')
-        )
         qs = (
-            Recipe.objects.filter(user=user)
-            .annotate(
-                is_favorite_annotated=Exists(Favorite.objects.filter(user=user, recipe=OuterRef('pk'))),
-                favorite_count_annotated=Coalesce(Subquery(favorite_count, output_field=IntegerField()), Value(0)),
-            )
+            with_social(Recipe.objects.filter(user=self.request.user), self.request.user)
+            .select_related('user')
             # Sin esto, cada receta de la página hace sus propias consultas de ingredientes, pasos y categorías.
             .prefetch_related('ingredients', 'steps', 'categories')
             .order_by('-created_at')
@@ -172,6 +219,30 @@ class RecipeViewSet(viewsets.ModelViewSet):
         Favorite.objects.get_or_create(user=request.user, recipe=recipe)
         return Response({'is_favorite': True, 'message': '¡Agregado a favoritos!'})
 
+    @action(detail=True, methods=['post', 'delete'])
+    def publish(self, request, pk=None):
+        """POST publica la receta en Explorar (si tiene lo necesario); DELETE la saca (el link sigue andando)."""
+        recipe = self.get_object()
+        if request.method == 'DELETE':
+            if recipe.published_at:
+                recipe.published_at = None
+                recipe.save(update_fields=['published_at'])
+            return Response(self.get_serializer(recipe).data)
+        if recipe.saved_from_id:
+            return error('Es una copia de la receta de otra persona: solo quien la creó puede publicarla.')
+        missing = publish_missing(recipe)
+        if missing:
+            return Response(
+                {'detail': 'Para publicarla le falta completar algunas cosas.', 'missing': missing},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not recipe.published_at:
+            # Publicada implica que se pueda abrir por link: el feed abre /receta/<uuid>.
+            recipe.published_at = timezone.now()
+            recipe.is_public = True
+            recipe.save(update_fields=['published_at', 'is_public'])
+        return Response(self.get_serializer(recipe).data)
+
 
 class SharedRecipeView(RetrieveAPIView):
     """Receta por uuid: las públicas para cualquiera y, con sesión, también las propias."""
@@ -183,13 +254,83 @@ class SharedRecipeView(RetrieveAPIView):
         visible = Q(is_public=True)
         if self.request.user.is_authenticated:
             visible |= Q(user=self.request.user)
-        return Recipe.objects.filter(visible).prefetch_related('ingredients', 'steps', 'categories')
+        return (
+            with_social(Recipe.objects.filter(visible), self.request.user)
+            .select_related('user').prefetch_related('ingredients', 'steps', 'categories')
+        )
 
     def get_object(self):
         try:
             return super().get_object()
         except Http404:
             raise NotFound('Esta receta no existe o ya no está compartida.')
+
+
+class SaveSharedRecipeView(APIView):
+    """"Guardar en mi recetario": copia una receta ajena que se ve por link o en Explorar."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, uuid):
+        original = Recipe.objects.filter(uuid=uuid, is_public=True).first()
+        if not original:
+            raise NotFound('Esta receta no existe o ya no está compartida.')
+        if original.user_id == request.user.id:
+            return error('Esta receta ya está en tu recetario.')
+        copy, created = save_copy(original, request.user)
+        copy = with_social(Recipe.objects.filter(pk=copy.pk), request.user).select_related('user').get()
+        data = RecipeSerializer(copy, context={'request': request}).data
+        return Response(data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+class ExploreView(APIView):
+    """
+    Feed de Explorar. La primera página fija el corte (`cutoff`) y las siguientes lo repiten,
+    así el orden no se mueve mientras se scrollea: GET /api/explorar/?cutoff=<iso>&page=<n>.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        now = timezone.now()
+        cutoff = parse_datetime(request.query_params.get('cutoff') or '')
+        if cutoff is None or timezone.is_naive(cutoff) or cutoff > now:
+            cutoff = now
+        try:
+            page = min(max(int(request.query_params.get('page', 0)), 0), MAX_PAGES)
+        except ValueError:
+            page = 0
+
+        ids = ranked_ids(request.user, cutoff)
+        page_ids = ids[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        recipes = {
+            r.pk: r for r in with_social(Recipe.objects.filter(pk__in=page_ids), request.user)
+            .select_related('user').prefetch_related('ingredients', 'steps', 'categories')
+        }
+        # Una receta que se despublicó entre las dos consultas simplemente no sale.
+        ordered = [recipes[pk] for pk in page_ids if pk in recipes]
+        has_next = len(ids) > (page + 1) * PAGE_SIZE
+        return Response({
+            'cutoff': cutoff.isoformat(),
+            'page': page,
+            'next_page': page + 1 if has_next else None,
+            'results': RecipeSerializer(ordered, many=True, context={'request': request}).data,
+        })
+
+
+class ExploreSeenView(APIView):
+    """Marca recetas de Explorar como vistas (la app las manda en lote): {"recipes": [ids]}."""
+    permission_classes = [IsAuthenticated]
+    MAX_IDS = 50
+
+    def post(self, request):
+        raw = request.data.get('recipes')
+        if not isinstance(raw, list) or len(raw) > self.MAX_IDS:
+            return error(f'Mandá una lista de hasta {self.MAX_IDS} recetas.')
+        ids = {x for x in raw if isinstance(x, int) and not isinstance(x, bool)}
+        valid = Recipe.objects.filter(pk__in=ids, published_at__isnull=False).values_list('pk', flat=True)
+        ExploreSeen.objects.bulk_create(
+            [ExploreSeen(user=request.user, recipe_id=pk) for pk in valid], ignore_conflicts=True,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
@@ -422,6 +563,11 @@ def parse_week_start(value):
         return today - timedelta(days=today.weekday())
 
 
+def shopping_items(user, week_start):
+    items = ShoppingListItem.objects.filter(user=user, week_start=week_start).order_by('category', 'ingredient_name')
+    return ShoppingListItemSerializer(items, many=True).data
+
+
 class MealPlanViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     serializer_class = MealPlanSerializer
@@ -442,39 +588,8 @@ class MealPlanViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'])
     def generate_shopping_list(self, request):
         start = parse_week_start(request.data.get('week_start'))
-        plans = (
-            MealPlan.objects
-            .filter(user=request.user, date__range=(start, start + timedelta(days=6)), recipe__isnull=False)
-            .select_related('recipe')
-            .prefetch_related('recipe__ingredients')
-        )
-        # Una receta planeada dos veces suma sus ingredientes dos veces.
-        items = consolidate(ing for plan in plans for ing in plan.recipe.ingredients.all())
-        # Antes de la transacción: puede llamar a Gemini con lo que no está en el caché.
-        aisles = resolve_aisles(request.user, [item['name'] for item in items])
-
-        # Regeneramos: se va lo armado desde el plan y lo tachado; lo agregado a mano y sin tachar queda.
-        with transaction.atomic():
-            week_items = ShoppingListItem.objects.filter(user=request.user, week_start=start)
-            checked = {
-                normalize_name(name)
-                for name in week_items.filter(is_checked=True).values_list('ingredient_name', flat=True)
-            }
-            week_items.filter(Q(is_manual=False) | Q(is_checked=True)).delete()
-            ShoppingListItem.objects.bulk_create(
-                ShoppingListItem(
-                    user=request.user,
-                    week_start=start,
-                    ingredient_name=item['name'],
-                    quantity=format_quantity(item['quantity'], item['unit']),
-                    category=aisles[item['name']],
-                )
-                for item in items
-                if normalize_name(item['name']) not in checked
-            )
-
-        all_items = ShoppingListItem.objects.filter(user=request.user, week_start=start).order_by('category', 'ingredient_name')
-        return Response(ShoppingListItemSerializer(all_items, many=True).data)
+        rebuild_list(request.user, start)
+        return Response(shopping_items(request.user, start))
 
 
 class ShoppingListItemViewSet(viewsets.ModelViewSet):
@@ -506,6 +621,56 @@ class ShoppingListItemViewSet(viewsets.ModelViewSet):
             remember_user_choice(self.request.user, item.ingredient_name, item.category)
 
 
+class ShoppingListRecipeViewSet(viewsets.GenericViewSet):
+    """Recetas sumadas a las compras de una semana sin planificarlas."""
+    permission_classes = [IsAuthenticated]
+    serializer_class = ShoppingListRecipeSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        return ShoppingListRecipe.objects.filter(user=self.request.user).select_related('recipe')
+
+    def recipes_data(self, week_start):
+        return self.get_serializer(self.get_queryset().filter(week_start=week_start), many=True).data
+
+    def full_list(self, week_start, code=status.HTTP_200_OK):
+        return Response({
+            'items': shopping_items(self.request.user, week_start),
+            'recipes': self.recipes_data(week_start),
+        }, status=code)
+
+    def list(self, request):
+        try:
+            week_start = date.fromisoformat(request.query_params.get('week_start') or '')
+        except ValueError:
+            raise ValidationError({'week_start': 'Fecha inválida, se espera AAAA-MM-DD.'})
+        return Response(self.recipes_data(week_start))
+
+    def create(self, request):
+        serializer = AddShoppingRecipesSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        uuids = {entry['recipe'] for entry in data['recipes']}
+        recipes = {
+            r.uuid: r for r in Recipe.objects.filter(user=request.user, uuid__in=uuids).prefetch_related('ingredients')
+        }
+        if len(recipes) != len(uuids):
+            raise ValidationError({'recipes': 'Solo podés sumar tus propias recetas.'})
+        entries = [
+            (recipes[entry['recipe']], entry.get('servings') or recipes[entry['recipe']].servings or 1)
+            for entry in data['recipes']
+        ]
+        add_recipes(request.user, data['week_start'], entries)
+        return self.full_list(data['week_start'], status.HTTP_201_CREATED)
+
+    def destroy(self, request, pk=None):
+        added = self.get_object()
+        added.delete()
+        # Lo tachado queda: si no, al quitar otra receta volvería a aparecer lo que ya se compró.
+        rebuild_list(request.user, added.week_start, keep_checked=True)
+        return self.full_list(added.week_start)
+
+
 # ---------------------------------------------------------------------------
 # Importar recetas con IA
 # ---------------------------------------------------------------------------
@@ -521,18 +686,96 @@ def import_recipe_view(request):
     if not is_allowed_video_url(url):
         return error('Solo se pueden importar videos de YouTube, TikTok, Instagram y Facebook.')
 
-    def extract():
-        workdir, audio_path, description, thumbnail = download_audio_from_url(url)
-        try:
-            if not audio_path:
-                raise AIInputError(
-                    'No pudimos bajar el video. Revisá que sea público y que no dure más de 20 minutos.'
-                )
-            return extract_recipe_from_audio(audio_path, description, thumbnail)
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+    return run_ai_import(request, draft_key('video', [url.encode()]), lambda: extract_from_video(url), VIDEO_FAILURE)
 
-    return run_ai_import(request, extract, 'No pudimos sacar una receta de este video.')
+
+def remaining_imports_today(user):
+    usage, _ = UserUsage.objects.get_or_create(user=user)
+    usage.reset_if_new_day()
+    return max(0, settings.PIZCA_MAX_IMPORTS_PER_USER_PER_DAY - usage.import_count)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@throttle_classes([ImportRateThrottle])
+def list_collection_view(request):
+    """
+    Colección de TikTok o playlist de YouTube: lista los videos (sin IA, no gasta cupo).
+    Si el link resulta ser un video suelto devuelve is_collection=False y el cliente sigue
+    con la importación de siempre (pasa con los links cortos de TikTok, que no dicen qué son).
+    """
+    url = str(request.data.get('url') or '').strip()
+    if not url:
+        return error('Falta el link.')
+    if not is_allowed_video_url(url):
+        return error('Solo se pueden importar colecciones de TikTok y playlists de YouTube.')
+    try:
+        collection = list_collection(url)
+    except AIInputError as e:
+        return error(str(e))
+    if collection is None:
+        return Response({'is_collection': False})
+
+    videos = [v for v in collection['videos'] if is_allowed_video_url(v['url'])]
+    urls = [v['url'] for v in videos]
+    already = set(
+        Recipe.objects.filter(user=request.user, original_url__in=urls).values_list('original_url', flat=True)
+    )
+    return Response({
+        'is_collection': True,
+        'title': collection['title'],
+        'videos': videos,
+        'already_imported': [u for u in urls if u in already],
+        'remaining_today': remaining_imports_today(request.user),
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@throttle_classes([ImportRateThrottle])
+def import_collection_item_view(request):
+    """
+    Un video de una colección: se extrae y se guarda directo (privada), sin borrador.
+    Si ya está importado no gasta cupo y devuelve skipped=True.
+    """
+    url = str(request.data.get('url') or '').strip()
+    if not url:
+        return error('Falta el link del video.')
+    if not is_allowed_video_url(url) or len(url) > Recipe._meta.get_field('original_url').max_length:
+        return error('Link de video inválido.')
+    category = request.data.get('category')
+    categories = []
+    if category not in (None, ''):
+        # Se valida antes de gastar la llamada a la IA.
+        if not str(category).isdigit() or not Category.objects.filter(
+            Q(user__isnull=True) | Q(user=request.user), pk=int(category)
+        ).exists():
+            return error('Categoría inválida.')
+        categories = [int(category)]
+
+    existing = Recipe.objects.filter(user=request.user, original_url=url).first()
+    if existing:
+        data = RecipeSerializer(existing, context={'request': request}).data
+        return Response({'skipped': True, 'recipe': data})
+
+    recipe, failure = _ai_import(request, lambda: extract_from_video(url), VIDEO_FAILURE)
+    if failure:
+        return failure
+
+    # Sin cupo de fotos se guarda igual, sin portada: la receta ya gastó la llamada a la IA.
+    usage, _ = UserUsage.objects.get_or_create(user=request.user)
+    if not usage.can_upload_image(settings.PIZCA_MAX_IMAGES_PER_USER_PER_DAY):
+        recipe.pop('image_url', None)
+
+    serializer = RecipeSerializer(
+        data={**recipe, 'original_url': url, 'categories': categories},
+        context={'request': request},
+    )
+    if not serializer.is_valid():
+        logger.warning('Receta de colección inválida %s: %s', url, serializer.errors)
+        return error('La receta de este video salió incompleta.')
+    serializer.save(user=request.user)
+    return Response({'skipped': False, 'recipe': serializer.data}, status=status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])
@@ -557,7 +800,8 @@ def import_recipe_from_file_view(request):
             mp3_path = convert_audio_to_mp3(path)
             return extract_recipe_from_audio(mp3_path, '', None, require_audio=True)
 
-    return run_ai_import(request, extract, 'No pudimos entender el audio. Probá de nuevo en un rato.')
+    key = draft_key('audio', uploaded_file.chunks())
+    return run_ai_import(request, key, extract, 'No pudimos entender el audio. Probá de nuevo en un rato.')
 
 
 @api_view(['POST'])
@@ -571,7 +815,7 @@ def import_recipe_from_text_view(request):
         return error('El texto es demasiado largo (máximo 50.000 caracteres).')
 
     return run_ai_import(
-        request, lambda: extract_recipe_from_text(text),
+        request, draft_key('texto', [text.encode()]), lambda: extract_recipe_from_text(text),
         'No encontramos una receta en el texto. Probá sumando ingredientes y pasos.',
     )
 
@@ -595,9 +839,9 @@ def import_recipe_from_web_view(request):
             tag.decompose()
         text = soup.get_text(separator=' ', strip=True)[:100_000]
         recipe = extract_recipe_from_text(
-            'Por favor extrae la receta estructurada del siguiente contenido de una página web. '
-            f'Elimina las historias/publicidades/comentarios del blog:\n\n{text}',
+            text,
             strict_mode=True,
+            source='Es el texto de una página web: dejá afuera historias, publicidades y comentarios del blog.',
         )
         if recipe and og_image and og_image.get('content'):
             # Muchos sitios la ponen relativa ("/img/a.jpg") o sin protocolo ("//cdn.../a.jpg").
@@ -607,7 +851,7 @@ def import_recipe_from_web_view(request):
         return recipe
 
     return run_ai_import(
-        request, extract,
+        request, draft_key('web', [url.encode()]), extract,
         'No pudimos sacar la receta de este sitio (algunos bloquean la lectura automática). '
         'Copiá el texto de la receta y usá "Pegar texto".',
         failure_status=status.HTTP_400_BAD_REQUEST,
@@ -635,7 +879,7 @@ def ideas(request):
     if len(user_message) > MAX_IDEAS_MESSAGE_CHARS:
         return error('Mensaje demasiado largo (máximo 2000 caracteres).')
 
-    limit_msg = check_usage_limits(request.user)
+    usage, limit_msg = reserve_usage(request.user)
     if limit_msg:
         return error(limit_msg, status.HTTP_429_TOO_MANY_REQUESTS)
 
@@ -663,9 +907,15 @@ def ideas(request):
 
     try:
         result = call_ideas(user_message, build_recipes_summary(recipes))
+    except AIQuotaError:
+        usage.refund_import()
+        return error(SYSTEM_LIMIT_MESSAGE, status.HTTP_429_TOO_MANY_REQUESTS)
+    except AIUnavailableError:
+        usage.refund_import()
+        logger.warning('Ideas: Gemini saturado', exc_info=True)
+        return error(SATURATED_MESSAGE, status.HTTP_503_SERVICE_UNAVAILABLE)
     except Exception:
         logger.exception('Falló Ideas')
         return error('Ideas no está disponible en este momento. Intentá de nuevo.', status.HTTP_503_SERVICE_UNAVAILABLE)
 
-    record_usage(request.user)
     return Response(result)

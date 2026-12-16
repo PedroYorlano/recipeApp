@@ -29,12 +29,16 @@ interface AppContextType {
     isAuthLoading: boolean;
     user: User | null;
     fetchRecipes: () => Promise<void>;
+    /** Vuelve a pedir recetas y categorías sin vaciar la pantalla (pull to refresh). Si falla, tira el error. */
+    refreshHome: () => Promise<void>;
     fetchMoreRecipes: () => Promise<void>;
     createCategory: (name: string) => Promise<Category>;
     saveRecipe: (recipe: Recipe) => Promise<void>;
     deleteRecipe: (id: number) => Promise<void>;
     toggleFavorite: (recipeId: number) => Promise<void>;
     markRecipePublic: (recipeId: number) => void;
+    /** Actualiza una receta de la lista con lo que devolvió el backend (p. ej. al publicarla). */
+    patchRecipe: (recipe: Recipe) => void;
     importRecipeAI: (url: string) => Promise<Recipe>;
     importRecipeAIAudio: (fileUri: string, fileName: string, fileType: string, webFile?: File) => Promise<Recipe>;
     importRecipeAIText: (text: string) => Promise<Recipe>;
@@ -140,10 +144,10 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
     }, [isAuthenticated, handleAuthFailure]);
 
     // Primera página con los filtros actuales (resetea la lista).
-    const fetchRecipes = useCallback(async () => {
+    const loadFirstPage = useCallback(async (silent: boolean) => {
         const requestId = ++requestIdRef.current;
         firstPageLoadingRef.current = true;
-        setLoading(true);
+        if (!silent) setLoading(true);
         try {
             const data = await getRecipesService(selectedCategory, debouncedSearch || undefined, showFavorites || undefined);
             if (requestId !== requestIdRef.current) return;
@@ -151,6 +155,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
             setNextCursor(data.next);
         } catch (e) {
             if (requestId !== requestIdRef.current || handleAuthFailure(e)) return;
+            if (silent) throw e;
             notify('Error', 'No pudimos cargar tus recetas.');
         } finally {
             if (requestId === requestIdRef.current) {
@@ -159,6 +164,16 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
             }
         }
     }, [selectedCategory, debouncedSearch, showFavorites, handleAuthFailure]);
+
+    const fetchRecipes = useCallback(() => loadFirstPage(false), [loadFirstPage]);
+
+    const refreshHome = useCallback(async () => {
+        await Promise.all([
+            loadFirstPage(true),
+            // Si fallan solo las categorías, quedan las que había.
+            getCategoriesService().then(setCategories).catch(() => {}),
+        ]);
+    }, [loadFirstPage]);
 
     useEffect(() => {
         if (isAuthenticated) fetchRecipes();
@@ -225,6 +240,10 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
         setRecipes(prev => prev.map(r => (r.id === recipeId ? { ...r, is_public: true } : r)));
     }, []);
 
+    const patchRecipe = useCallback((recipe: Recipe) => {
+        setRecipes(prev => prev.map(r => (r.id === recipe.id ? { ...r, ...recipe } : r)));
+    }, []);
+
     const importRecipeAI = useCallback(async (url: string) => (await importRecipeService(url)).recipe, []);
     const importRecipeAIAudio = useCallback(
         async (fileUri: string, fileName: string, fileType: string, webFile?: File) =>
@@ -247,8 +266,8 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
         showFavorites, setShowFavorites,
         loading, loadingMore, hasMore: !!nextCursor,
         isAuthenticated, isAuthLoading, user,
-        fetchRecipes, fetchMoreRecipes,
-        saveRecipe, deleteRecipe, toggleFavorite, markRecipePublic,
+        fetchRecipes, refreshHome, fetchMoreRecipes,
+        saveRecipe, deleteRecipe, toggleFavorite, markRecipePublic, patchRecipe,
         importRecipeAI, importRecipeAIAudio, importRecipeAIText, importRecipeAIWeb,
         login, register, verifyRegisterOTP, logout, createCategory,
         isCreateMenuVisible, setCreateMenuVisible,
@@ -258,8 +277,8 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
         initialImportUrl, setInitialImportUrl,
     }), [
         recipes, categories, selectedCategory, searchQuery, showFavorites, loading, loadingMore, nextCursor,
-        isAuthenticated, isAuthLoading, user, fetchRecipes, fetchMoreRecipes, saveRecipe, deleteRecipe,
-        toggleFavorite, markRecipePublic, importRecipeAI, importRecipeAIAudio, importRecipeAIText,
+        isAuthenticated, isAuthLoading, user, fetchRecipes, refreshHome, fetchMoreRecipes, saveRecipe, deleteRecipe,
+        toggleFavorite, markRecipePublic, patchRecipe, importRecipeAI, importRecipeAIAudio, importRecipeAIText,
         importRecipeAIWeb, login, register, verifyRegisterOTP, logout, createCategory,
         isCreateMenuVisible, formModalVisible, editingRecipe, createMode, initialImportUrl,
     ]);
