@@ -8,7 +8,7 @@ rama → PR → CI (lint, tipos, build web, tests) → merge a main
                                                    └─ GitHub Actions: CI + deploy del backend a Cloud Run (si cambió backend/)
 ```
 
-- **Frontend**: Vercel, proyecto `pizca`, Root Directory `frontend`. Cada push a una rama que no es `main` genera un preview; `main` va a producción (https://pizca-brown.vercel.app). `ignoreCommand` en `frontend/vercel.json` evita buildear si no cambió `frontend/`.
+- **Frontend**: Vercel, proyecto `pizca`, Root Directory `frontend`. Cada push a una rama que no es `main` genera un preview; `main` va a producción (https://pizca-recetas.com; `pizca-brown.vercel.app` redirige ahí). `ignoreCommand` en `frontend/vercel.json` evita buildear si no cambió `frontend/`.
 - **Backend**: Cloud Run, servicio `pizca` en el proyecto `pizca-yorlano`, región `us-east5`, `--max-instances=1`. Lo deploya `.github/workflows/deploy-backend.yml`.
 - **Migraciones**: corren solas al arrancar el contenedor (`CMD` del `backend/Dockerfile`). Si una falla, la revisión nueva no levanta y sigue la anterior.
 - **Base**: Neon, proyecto `cool-dream-46370959` (aws-us-east-2).

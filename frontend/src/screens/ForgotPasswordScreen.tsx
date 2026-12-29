@@ -8,11 +8,19 @@ import { ILLUSTRATIONS } from '../constants/brand';
 import { CodeInput } from '../components/ui/CodeInput';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { requestPasswordResetService, verifyPasswordResetOTPService } from '../services/api';
+import { ApiError, checkPasswordResetOTPService, requestPasswordResetService, verifyPasswordResetOTPService } from '../services/api';
 import { notify, getErrorMessage } from '../utils/dialogs';
 
+type Step = 'request' | 'code' | 'password';
+
+const TITLES: Record<Step, string> = {
+    request: 'Recuperá tu cuenta',
+    code: 'Revisá tu email',
+    password: 'Nueva contraseña',
+};
+
 export const ForgotPasswordScreen = () => {
-    const [step, setStep] = useState<'request' | 'verify'>('request');
+    const [step, setStep] = useState<Step>('request');
     const [email, setEmail] = useState('');
     const [otpCode, setOtpCode] = useState('');
     const [newPassword, setNewPassword] = useState('');
@@ -45,7 +53,8 @@ export const ForgotPasswordScreen = () => {
         setLoading(true);
         try {
             await requestPasswordResetService(email.trim());
-            setStep('verify');
+            setOtpCode('');
+            setStep('code');
             setResendCooldown(60);
         } catch (error) {
             notify("Error", getErrorMessage(error, "No pudimos mandar el código. Probá de nuevo."));
@@ -54,12 +63,27 @@ export const ForgotPasswordScreen = () => {
         }
     };
 
-    const handleVerifyAndReset = async () => {
-        if (!otpCode || otpCode.length !== 6) {
+    // Recibe el código porque al completarse la última casilla el estado todavía no se actualizó.
+    const handleCheckCode = async (code: string) => {
+        if (loading) return;
+        if (code.length !== 6) {
             notify("Código incompleto", "Ingresá el código de 6 dígitos.");
             return;
         }
 
+        setLoading(true);
+        try {
+            await checkPasswordResetOTPService(email.trim(), code);
+            setStep('password');
+        } catch (error) {
+            setOtpCode('');
+            notify("Error", getErrorMessage(error, "No pudimos validar el código. Probá de nuevo."));
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleSavePassword = async () => {
         if (!newPassword || newPassword.length < 8) {
             notify("Contraseña muy corta", "Tiene que tener al menos 8 caracteres.");
             return;
@@ -70,7 +94,12 @@ export const ForgotPasswordScreen = () => {
             await verifyPasswordResetOTPService(email.trim(), otpCode, newPassword);
             notify("¡Listo!", "Ya podés ingresar con tu nueva contraseña.", () => router.replace('/login'));
         } catch (error) {
-            notify("Error", getErrorMessage(error, "No pudimos cambiar la contraseña. Revisá el código."));
+            if (error instanceof ApiError && (error.body as { reason?: string } | null)?.reason === 'otp') {
+                // El código venció o se pidió otro mientras tanto: hay que cargarlo de nuevo.
+                setOtpCode('');
+                setStep('code');
+            }
+            notify("Error", getErrorMessage(error, "No pudimos cambiar la contraseña. Probá de nuevo."));
         } finally {
             setLoading(false);
         }
@@ -79,7 +108,8 @@ export const ForgotPasswordScreen = () => {
     const handleResendOTP = async () => {
         setLoading(true);
         try {
-            await requestPasswordResetService(email);
+            await requestPasswordResetService(email.trim());
+            setOtpCode('');
             setResendCooldown(60);
             notify("Código enviado", "Te mandamos uno nuevo a tu email.");
         } catch (error) {
@@ -97,7 +127,7 @@ export const ForgotPasswordScreen = () => {
                     keyboardShouldPersistTaps="handled"
                 >
                     <TouchableOpacity
-                        onPress={() => (step === 'verify' ? setStep('request') : router.replace('/login'))}
+                        onPress={() => (step === 'request' ? router.replace('/login') : setStep(step === 'password' ? 'code' : 'request'))}
                         className="w-11 h-11 rounded-full bg-white border border-pizca-linea items-center justify-center mb-5"
                         accessibilityLabel="Volver"
                     >
@@ -106,39 +136,28 @@ export const ForgotPasswordScreen = () => {
 
                     <View className="flex-row items-end justify-between gap-3 mb-2">
                         <Text className="font-display text-[40px] leading-[42px] text-pizca-marron flex-1" accessibilityRole="header">
-                            {step === 'request' ? 'Recuperá tu cuenta' : 'Nueva contraseña'}
+                            {TITLES[step]}
                         </Text>
                         <Image source={ILLUSTRATIONS.frutilla} style={{ width: 50, height: 55 }} resizeMode="contain" accessible={false} />
                     </View>
                     <Text className="text-base text-pizca-texto2 mb-6">
-                        {step === 'request'
-                            ? 'Te mandamos un código a tu email para elegir una contraseña nueva.'
-                            : <>Si <Text className="font-extrabold text-pizca-marron">{email}</Text> tiene cuenta, te llegó un código de 6 dígitos.</>}
+                        {step === 'request' && 'Te mandamos un código a tu email para elegir una contraseña nueva.'}
+                        {step === 'password' && 'Elegí una que no uses en otro lado. Se va a cerrar la sesión en tus otros dispositivos.'}
+                        {step === 'code' && <>Si <Text className="font-extrabold text-pizca-marron">{email}</Text> tiene cuenta, te llegó un código de 6 dígitos.</>}
                     </Text>
 
-                    {step === 'request' ? (
+                    {step === 'request' && (
                         <>
-                            <Input label="Email" placeholder="Ej: hola@pizca.app" value={email} onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" autoComplete="email" onSubmitEditing={handleRequestOTP} />
+                            <Input label="Email" placeholder="Ej: vos@ejemplo.com" value={email} onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" autoComplete="email" onSubmitEditing={handleRequestOTP} />
                             <Button title="Mandarme el código" onPress={handleRequestOTP} loading={loading} className="mt-1.5" />
                         </>
-                    ) : (
+                    )}
+
+                    {step === 'code' && (
                         <>
                             <Text className="text-[13px] font-extrabold text-pizca-marron mb-1.5">Código</Text>
-                            <View className="mb-4"><CodeInput value={otpCode} onChange={setOtpCode} autoFocus /></View>
-                            <Input
-                                label="Contraseña nueva"
-                                placeholder="Mínimo 8 caracteres"
-                                value={newPassword}
-                                onChangeText={setNewPassword}
-                                secureTextEntry={!showPassword}
-                                autoComplete="new-password"
-                                rightIcon={
-                                    <TouchableOpacity onPress={() => setShowPassword(!showPassword)} className="p-1" accessibilityLabel={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}>
-                                        {showPassword ? <EyeOff size={20} color="#6B5A4E" /> : <Eye size={20} color="#6B5A4E" />}
-                                    </TouchableOpacity>
-                                }
-                            />
-                            <Button title="Guardar contraseña" onPress={handleVerifyAndReset} loading={loading} className="mt-1.5" />
+                            <View className="mb-4"><CodeInput value={otpCode} onChange={setOtpCode} onComplete={handleCheckCode} autoFocus /></View>
+                            <Button title="Continuar" onPress={() => handleCheckCode(otpCode)} loading={loading} className="mt-1.5" />
                             <View className="items-center pt-4">
                                 {resendCooldown > 0 ? (
                                     <Text className="text-pizca-texto2 text-sm">
@@ -150,6 +169,27 @@ export const ForgotPasswordScreen = () => {
                                     </TouchableOpacity>
                                 )}
                             </View>
+                        </>
+                    )}
+
+                    {step === 'password' && (
+                        <>
+                            <Input
+                                label="Contraseña nueva"
+                                placeholder="Mínimo 8 caracteres"
+                                value={newPassword}
+                                onChangeText={setNewPassword}
+                                secureTextEntry={!showPassword}
+                                autoComplete="new-password"
+                                autoFocus
+                                onSubmitEditing={handleSavePassword}
+                                rightIcon={
+                                    <TouchableOpacity onPress={() => setShowPassword(!showPassword)} className="p-1" accessibilityLabel={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}>
+                                        {showPassword ? <EyeOff size={20} color="#6B5A4E" /> : <Eye size={20} color="#6B5A4E" />}
+                                    </TouchableOpacity>
+                                }
+                            />
+                            <Button title="Guardar contraseña" onPress={handleSavePassword} loading={loading} className="mt-1.5" />
                         </>
                     )}
 

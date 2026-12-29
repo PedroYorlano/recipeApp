@@ -28,6 +28,8 @@
       width: 100%; padding: 12px 14px; border: 1px solid var(--linea); border-radius: 12px;
       background: var(--crema); color: var(--marron); font: inherit;
     }
+    /* El autocompletado pinta el campo de amarillo: se recorta a las letras y se ve el de siempre. */
+    input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus { -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: #3F3128; caret-color: #3F3128; transition: background-color 99999s; }
     input:focus { outline: 2px solid var(--mostaza); outline-offset: 1px; }
     .boton {
       display: block; width: 100%; margin-top: 24px; padding: 14px; border: 0; border-radius: 999px;

@@ -55,7 +55,7 @@ export const LoginScreen = () => {
 
                     <Input
                         label="Email o usuario"
-                        placeholder="Ej: hola@pizca.app"
+                        placeholder="Ej: vos@ejemplo.com"
                         value={username}
                         onChangeText={setUsername}
                         autoCapitalize="none"

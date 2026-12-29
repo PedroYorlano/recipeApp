@@ -219,7 +219,7 @@ SIMPLE_JWT = {
 # valen en /api/: ver recetas.oauth.validate_resource. Vacío = sin MCP remoto.
 PIZCA_MCP_RESOURCE = config('PIZCA_MCP_RESOURCE', default='')
 # La web de Pizca: la pantalla de login manda ahí a registrarse.
-PIZCA_WEB_URL = config('PIZCA_WEB_URL', default='https://pizca-brown.vercel.app')
+PIZCA_WEB_URL = config('PIZCA_WEB_URL', default='https://pizca-recetas.com')
 LOGIN_URL = '/cuenta/login/'
 CSRF_TRUSTED_ORIGINS = [o for o in config('CSRF_TRUSTED_ORIGINS', default='').split(',') if o]
 

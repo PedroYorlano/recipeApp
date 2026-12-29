@@ -19,6 +19,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.http import Http404
+from django.template.loader import render_to_string
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from django.utils.dateparse import parse_datetime
@@ -361,6 +362,7 @@ def generate_otp():
 
 EMAIL_LIMIT_MESSAGE = 'Ya pediste un código hace poco. Esperá un minuto y, si no te llega, probá más tarde.'
 EMAIL_FAILED_MESSAGE = 'No pudimos mandarte el mail. Probá de nuevo en un rato.'
+IGNORE_REGISTER = 'Si no quisiste crear una cuenta, ignorá este mail.'
 
 
 def reserve_email(request, email):
@@ -368,10 +370,19 @@ def reserve_email(request, email):
     return SentEmail.try_reserve(email, (BaseThrottle().get_ident(request) or '')[:64])
 
 
-def send_code(reservation, subject, body):
-    """Manda el código a la casilla reservada. Si falla, devuelve False y libera la reserva para poder reintentar."""
+def send_code(reservation, code, subject, title, intro, ignore):
+    """
+    Manda el código a la casilla reservada, con la plantilla de la marca y una versión en texto.
+    Si falla, devuelve False y libera la reserva para poder reintentar.
+    """
+    minutes = int(OTP_TTL.total_seconds() // 60)
+    text = f'{intro}\n\nTu código es: {code}\n\nVence en {minutes} minutos.\n\n{ignore} No le pases este código a nadie.'
+    html = render_to_string('email/codigo.html', {
+        'title': title, 'intro': intro, 'code': code, 'ignore': ignore, 'minutes': minutes,
+        'web_url': settings.PIZCA_WEB_URL.rstrip('/'),
+    })
     try:
-        send_mail(subject=subject, message=body, from_email=settings.DEFAULT_FROM_EMAIL,
+        send_mail(subject=subject, message=text, html_message=html, from_email=settings.DEFAULT_FROM_EMAIL,
                   recipient_list=[reservation.email], fail_silently=False)
         return True
     except Exception:
@@ -458,8 +469,8 @@ class RegisterView(AuthView):
             },
         )
         if not send_code(
-            reservation, 'Código de verificación - Pizca',
-            f'Tu código para registrarte en Pizca es: {otp_code}\n\nVence en 10 minutos.',
+            reservation, otp_code, 'Código de verificación - Pizca', title='¡Te damos la bienvenida!',
+            intro='Con este código terminás de crear tu cuenta en Pizca.', ignore=IGNORE_REGISTER,
         ):
             return error(EMAIL_FAILED_MESSAGE, status.HTTP_503_SERVICE_UNAVAILABLE)
         return Response({'message': 'Te mandamos un código por mail.', 'email': email})
@@ -518,8 +529,8 @@ class RegisterResendView(AuthView):
         otp_code = generate_otp()
         # Se guarda recién si el mail salió: si no, el código anterior sigue sirviendo.
         if not send_code(
-            reservation, 'Nuevo código de verificación - Pizca',
-            f'Tu nuevo código es: {otp_code}\n\nVence en 10 minutos.',
+            reservation, otp_code, 'Nuevo código de verificación - Pizca', title='Tu código nuevo',
+            intro='Con este código terminás de crear tu cuenta en Pizca. El anterior ya no sirve.', ignore=IGNORE_REGISTER,
         ):
             return error(EMAIL_FAILED_MESSAGE, status.HTTP_503_SERVICE_UNAVAILABLE)
         pending.otp_code = otp_code
@@ -542,8 +553,9 @@ class PasswordResetRequestView(AuthView):
         if reservation:
             otp_code = generate_otp()
             if send_code(
-                reservation, 'Restablecer contraseña - Pizca',
-                f'Hola {user.username},\n\nPediste restablecer tu contraseña. Tu código es: {otp_code}\n\nVence en 10 minutos.',
+                reservation, otp_code, 'Restablecer contraseña - Pizca', title='Recuperá tu cuenta',
+                intro=f'Hola, {user.username}. Con este código podés elegir una contraseña nueva.',
+                ignore='Si no lo pediste, ignorá este mail: tu contraseña sigue siendo la misma.',
             ):
                 with transaction.atomic():
                     PasswordResetOTP.objects.filter(user=user).delete()
@@ -556,6 +568,34 @@ class PasswordResetRequestView(AuthView):
         })
 
 
+def check_reset_otp(email, code):
+    """(otp, None) si el código sirve, o (None, Response de error). `reason` le dice a la app que vuelva a pedirlo."""
+    user = User.objects.filter(email__iexact=email).first()
+    otp = PasswordResetOTP.objects.filter(user=user).order_by('-created_at').first() if user else None
+    # Sin código pendiente, el mismo mensaje que uno equivocado: no se revela si la cuenta existe.
+    message = check_otp(otp, code) if otp else 'El código es incorrecto.'
+    if message:
+        return None, Response({'error': message, 'reason': 'otp'}, status=status.HTTP_400_BAD_REQUEST)
+    return otp, None
+
+
+class PasswordResetCheckView(AuthView):
+    """Valida el código antes de pedir la contraseña nueva. No lo gasta: se vuelve a mandar al guardarla."""
+
+    def post(self, request):
+        email = clean_email(request.data.get('email'))
+        otp_code = str(request.data.get('otp_code', '')).strip()
+        if not email or not otp_code:
+            return error('Faltan el mail o el código.')
+        otp, failure = check_reset_otp(email, otp_code)
+        if failure:
+            return failure
+        # Que no venza mientras la persona piensa la contraseña.
+        otp.expires_at = timezone.now() + OTP_TTL
+        otp.save(update_fields=['expires_at'])
+        return Response({'message': 'Código correcto.'})
+
+
 class PasswordResetVerifyView(AuthView):
     def post(self, request):
         email = clean_email(request.data.get('email'))
@@ -564,14 +604,10 @@ class PasswordResetVerifyView(AuthView):
         if not email or not otp_code or not new_password:
             return error('Faltan el mail, el código o la contraseña nueva.')
 
-        user = User.objects.filter(email__iexact=email).first()
-        otp = PasswordResetOTP.objects.filter(user=user).order_by('-created_at').first() if user else None
-        if not otp:
-            # Mismo mensaje que un código equivocado: no se revela si la cuenta existe.
-            return error('El código es incorrecto.')
-        otp_error = check_otp(otp, otp_code)
-        if otp_error:
-            return error(otp_error)
+        otp, failure = check_reset_otp(email, otp_code)
+        if failure:
+            return failure
+        user = otp.user
         pwd_error = password_error(new_password, user)
         if pwd_error:
             return error(pwd_error)

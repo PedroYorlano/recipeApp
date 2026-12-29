@@ -6,6 +6,14 @@
   "outputDirectory": "dist",
   "ignoreCommand": "git diff --quiet HEAD^ HEAD -- .",
   "cleanUrls": true,
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "pizca-brown.vercel.app" }],
+      "destination": "https://pizca-recetas.com/:path*",
+      "permanent": false
+    }
+  ],
   "rewrites": [
     {
       "source": "/receta/:uuid",

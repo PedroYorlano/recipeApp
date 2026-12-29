@@ -2,6 +2,16 @@ import { ScrollViewStyleReset } from 'expo-router/html';
 import type { PropsWithChildren } from 'react';
 
 /**
+ * Al autocompletar, el navegador pinta el campo de amarillo o celeste con un estilo que no se puede
+ * pisar. Se recorta ese fondo a las letras (que van en marrón) y así se ve el campo de siempre.
+ */
+const WEB_CSS = `
+body { background-color: #FFF9EC; }
+input, textarea, select { outline: none; }
+input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus { -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: #3F3128; caret-color: #3F3128; transition: background-color 99999s; }
+`;
+
+/**
  * HTML raíz de la web (solo se usa en el export estático, nunca en nativo).
  * Acá van el manifest y los metas de la PWA.
  */
@@ -29,7 +39,7 @@ export default function Root({ children }: PropsWithChildren) {
         <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
 
         <ScrollViewStyleReset />
-        <style dangerouslySetInnerHTML={{ __html: 'body { background-color: #FFF9EC; } input, textarea, select { outline: none; }' }} />
+        <style dangerouslySetInnerHTML={{ __html: WEB_CSS }} />
       </head>
       <body>{children}</body>
     </html>

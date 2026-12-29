@@ -154,6 +154,10 @@ export const resendRegisterOTPService = (email: string) =>
 export const requestPasswordResetService = (email: string) =>
     request<{ message: string }>('/password-reset/request/', { method: 'POST', body: { email }, auth: false });
 
+/** Valida el código sin gastarlo: se vuelve a mandar junto con la contraseña nueva. */
+export const checkPasswordResetOTPService = (email: string, otpCode: string) =>
+    request<{ message: string }>('/password-reset/check/', { method: 'POST', body: { email, otp_code: otpCode }, auth: false });
+
 export const verifyPasswordResetOTPService = (email: string, otpCode: string, newPassword: string) =>
     request<{ message: string }>('/password-reset/verify/', {
         method: 'POST', body: { email, otp_code: otpCode, new_password: newPassword }, auth: false,

@@ -650,6 +650,39 @@ class OtpTests(TestCase):
         ahora = self.client.post('/api/token/', {**login, 'password': 'otra-clave-larga-7'}, format='json').data
         self.assertEqual(self.client.get('/api/me/', HTTP_AUTHORIZATION=f'Bearer {ahora["access"]}').status_code, 200)
 
+    def test_el_mail_va_con_plantilla_y_en_texto(self):
+        pending = self.register()
+        html, tipo = mail.outbox[0].alternatives[0]
+        self.assertEqual(tipo, 'text/html')
+        for cuerpo in (html, mail.outbox[0].body):
+            self.assertIn(pending.otp_code, cuerpo)
+        self.assertNotIn('{#', html)
+
+    def test_validar_el_codigo_de_reset_no_lo_gasta(self):
+        User.objects.create_user('ines', 'ines@example.com', 'contraseña-segura')
+        self.pedir_reset()
+        otp = PasswordResetOTP.objects.get()
+        PasswordResetOTP.objects.update(expires_at=timezone.now() + timedelta(seconds=30))
+        datos = {'email': 'ines@example.com', 'otp_code': otp.otp_code}
+        self.assertEqual(self.client.post('/api/password-reset/check/', datos, format='json').status_code, 200)
+        self.assertGreater(PasswordResetOTP.objects.get().expires_at, timezone.now() + timedelta(minutes=9))
+        r = self.client.post('/api/password-reset/verify/', {**datos, 'new_password': 'otra-clave-larga-7'}, format='json')
+        self.assertEqual(r.status_code, 200, r.content)
+        # Ya usado, no sirve más.
+        self.assertEqual(self.client.post('/api/password-reset/check/', datos, format='json').status_code, 400)
+
+    def test_validar_el_codigo_de_reset_cuenta_intentos_y_no_revela_cuentas(self):
+        User.objects.create_user('ines', 'ines@example.com', 'contraseña-segura')
+        self.pedir_reset()
+        otp = PasswordResetOTP.objects.get()
+        wrong = '000000' if otp.otp_code != '000000' else '111111'
+        no_existe = self.client.post('/api/password-reset/check/', {'email': 'nadie@example.com', 'otp_code': wrong}, format='json')
+        for _ in range(5):
+            existe = self.client.post('/api/password-reset/check/', {'email': 'ines@example.com', 'otp_code': wrong}, format='json')
+            self.assertEqual((existe.status_code, existe.data), (no_existe.status_code, no_existe.data))
+        r = self.client.post('/api/password-reset/check/', {'email': 'ines@example.com', 'otp_code': otp.otp_code}, format='json')
+        self.assertEqual(r.status_code, 400)
+
     def test_registro_completo(self):
         pending = self.register()
         self.assertIn(pending.otp_code, mail.outbox[0].body)

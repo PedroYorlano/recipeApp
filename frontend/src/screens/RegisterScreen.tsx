@@ -120,7 +120,7 @@ export const RegisterScreen = () => {
                     {step === 'form' ? (
                         <>
                             <Input label="Usuario" placeholder="Ej: ana_cocina" value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} autoComplete="username-new" />
-                            <Input label="Email" placeholder="Ej: hola@pizca.app" value={email} onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" autoComplete="email" />
+                            <Input label="Email" placeholder="Ej: vos@ejemplo.com" value={email} onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" autoComplete="email" />
                             <Input
                                 label="Contraseña"
                                 placeholder="Mínimo 8 caracteres"
