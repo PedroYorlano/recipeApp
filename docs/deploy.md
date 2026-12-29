@@ -10,7 +10,9 @@ rama → PR → CI (lint, tipos, build web, tests) → merge a main
 
 - **Frontend**: Vercel, proyecto `pizca`, Root Directory `frontend`. Cada push a una rama que no es `main` genera un preview; `main` va a producción (https://pizca-recetas.com; `pizca-brown.vercel.app` redirige ahí). `ignoreCommand` en `frontend/vercel.json` evita buildear si no cambió `frontend/`.
 - **Backend**: Cloud Run, servicio `pizca` en el proyecto `pizca-yorlano`, región `us-east5`, `--max-instances=1`. Lo deploya `.github/workflows/deploy-backend.yml`.
-- **Migraciones**: corren solas al arrancar el contenedor (`CMD` del `backend/Dockerfile`). Si una falla, la revisión nueva no levanta y sigue la anterior.
+- **Deploy del backend a mano**: `scripts/deploy-backend.sh`. No usar `gcloud run deploy` suelto: no corre las migraciones.
+- **Migraciones**: las corre el job `pizca-migrar` (con `crear_cliente_mcp`) en cada deploy, antes de pasar el tráfico a la revisión nueva. Si falla, el script corta y sigue la anterior. La versión anterior atiende unos segundos con la base ya migrada, así que borrar o renombrar una columna va en dos deploys.
+- **Ping**: el job `pizca-ping` de Cloud Scheduler llama a `/api/ping/` cada 5 minutos para que la instancia no se duerma. No toca la base.
 - **Base**: Neon, proyecto `cool-dream-46370959` (aws-us-east-2).
 - **MCP remoto** (conector de Claude): Cloud Run, servicio `pizca-mcp`, misma región y `--max-instances=1`. Por ahora se deploya a mano (ver abajo). El backend hace de servidor OAuth; ver `mcp/README.md`.
 
@@ -35,7 +37,7 @@ gcloud run deploy pizca-mcp --source mcp --project pizca-yorlano --region us-eas
   --max-instances=1 --allow-unauthenticated --memory 512Mi --env-vars-file ~/pizca-mcp-prod.yaml
 ```
 
-`--allow-unauthenticated` es a propósito: la autenticación es OAuth, no IAM. El secreto de introspección tiene que ser el mismo en los dos servicios. Si se cambia, hay que deployar primero el backend: `crear_cliente_mcp` lo actualiza al arrancar.
+`--allow-unauthenticated` es a propósito: la autenticación es OAuth, no IAM. El secreto de introspección tiene que ser el mismo en los dos servicios. Si se cambia, hay que deployar primero el backend: `scripts/deploy-backend.sh` corre `crear_cliente_mcp`, que lo actualiza.
 
 ## Rollback
 

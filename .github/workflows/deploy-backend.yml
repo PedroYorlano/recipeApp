@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "backend/**"
+      - "scripts/deploy-backend.sh"
       - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
 
@@ -35,20 +36,5 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Deploy a Cloud Run
-        run: >
-          gcloud run deploy pizca
-          --source backend
-          --project pizca-yorlano
-          --region us-east5
-          --max-instances=1
-          --allow-unauthenticated
-          --memory 1Gi
-          --timeout 300
-          --quiet
-      - name: Smoke test
-        run: |
-          url=$(gcloud run services describe pizca --project pizca-yorlano --region us-east5 --format 'value(status.url)')
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$url/api/")
-          echo "GET $url/api/ -> $code"
-          test "$code" -lt 500
+      - name: Migrar y deployar a Cloud Run
+        run: scripts/deploy-backend.sh

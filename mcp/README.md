@@ -26,7 +26,7 @@ Variables del servicio (`pizca-mcp-http`):
 |---|---|
 | `MCP_PUBLIC_URL` | URL pública del endpoint, con `/mcp`. Tiene que ser igual a `PIZCA_MCP_RESOURCE` del backend. |
 | `PIZCA_API_URL` | El backend, que también es el emisor OAuth (igual a `OAUTH_ISSUER`). |
-| `MCP_INTROSPECTION_CLIENT_ID` / `MCP_INTROSPECTION_CLIENT_SECRET` | Credenciales para la introspección. Las mismas van en el backend, que crea el cliente al arrancar (`crear_cliente_mcp`). |
+| `MCP_INTROSPECTION_CLIENT_ID` / `MCP_INTROSPECTION_CLIENT_SECRET` | Credenciales para la introspección. Las mismas van en el backend, que crea el cliente en cada deploy (`crear_cliente_mcp`). |
 
 Probarlo en local con Claude Code (backend con `DEBUG=True`, que acepta el callback a localhost):
 

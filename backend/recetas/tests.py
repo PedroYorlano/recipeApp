@@ -1015,7 +1015,8 @@ class GeminiSaturadoTests(TestCase):
         cache.clear()  # throttles
         ai._saturated_until.clear()
         self.addCleanup(ai._saturated_until.clear)
-        error = ai.genai_errors.ServerError(503, {'error': {'code': 503, 'message': 'high demand', 'status': 'UNAVAILABLE'}})
+        from google.genai import errors as genai_errors
+        error = genai_errors.ServerError(503, {'error': {'code': 503, 'message': 'high demand', 'status': 'UNAVAILABLE'}})
         patches = [
             mock.patch.object(ai.client.models, 'generate_content', side_effect=error),
             mock.patch.object(ai.time, 'sleep'),
@@ -1405,3 +1406,21 @@ class ExploreTests(TestCase):
         self.make_recipe(self.caro, 'Otra')
         self.client.post(f'/api/compartidas/{original.uuid}/guardar/')
         self.assertEqual(self.titles(), ['Otra'])
+
+
+class PingTests(TestCase):
+    def test_responde_sin_tocar_la_base(self):
+        with self.assertNumQueries(0):
+            response = self.client.get('/api/ping/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'ok')
+
+
+class ArranqueLivianoTests(TestCase):
+    def test_cargar_la_app_no_importa_gemini_ni_yt_dlp(self):
+        import subprocess
+        import sys
+        from django.conf import settings
+        code = "import config.wsgi, sys; print([m for m in ('google.genai', 'yt_dlp') if m in sys.modules])"
+        result = subprocess.run([sys.executable, '-c', code], cwd=settings.BASE_DIR, capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), '[]', result.stderr)

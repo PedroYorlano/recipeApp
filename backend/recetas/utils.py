@@ -7,16 +7,16 @@ import subprocess
 import tempfile
 import time
 
-import yt_dlp
 from decouple import config
-from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types
 
 from django.conf import settings
+from django.utils.functional import SimpleLazyObject
 
 from .models import AISLES, GlobalUsage
 from .units import preferred_unit
+
+# yt_dlp y google.genai se importan dentro de las funciones que los usan: son casi la mitad de la
+# carga de Django, y así un arranque en frío no los paga.
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,8 @@ def download_audio_from_url(video_url):
     Devuelve (carpeta, ruta_mp3, descripción, thumbnail) o (None, None, None, None) si falla.
     Quien llama borra la carpeta.
     """
+    import yt_dlp
+
     workdir = tempfile.mkdtemp(prefix='pizca-')
     ydl_opts = {
         'format': 'bestaudio/best',
@@ -82,6 +84,8 @@ def list_collection(url):
     Devuelve {'title', 'videos': [{'url', 'title'}]}, o None si el link es un video suelto.
     Tira AIInputError si no se puede leer (privada, inexistente).
     """
+    import yt_dlp
+
     ydl_opts = {
         'quiet': True,
         'no_warnings': True,
@@ -253,7 +257,14 @@ def clean_recipe(data) -> dict | None:
 
 
 GENAI_API_KEY = config('GENAI_API_KEY')
-client = genai.Client(api_key=GENAI_API_KEY)
+
+
+def _build_client():
+    from google import genai
+    return genai.Client(api_key=GENAI_API_KEY)
+
+
+client = SimpleLazyObject(_build_client)  # se crea en el primer uso
 
 # El Flash-Lite actual: el más barato de Gemini con audio y sin fecha de apagado. Se cambia desde el .env sin tocar código.
 GEMINI_MODEL = config('GEMINI_MODEL', default='gemini-3.5-flash-lite')
@@ -279,6 +290,8 @@ def generate_json(contents, retries=3, wait=10, schema=None):
     modelo inexistente) se propaga de una.
     Cada llamada, reintentos incluidos, descuenta del cupo global del día; sin cupo tira AIQuotaError.
     """
+    from google.genai import errors as genai_errors
+
     models = [m for m in dict.fromkeys((GEMINI_MODEL, GEMINI_FALLBACK_MODEL)) if m]
     # sort es estable: si los dos (o ninguno) están saturados, el principal queda primero.
     models.sort(key=lambda m: _saturated_until.get(m, 0) > time.monotonic())
@@ -307,6 +320,8 @@ def generate_json(contents, retries=3, wait=10, schema=None):
 
 
 def _call_gemini(model, contents, schema):
+    from google.genai import types
+
     if not GlobalUsage.try_reserve(settings.PIZCA_MAX_GEMINI_REQUESTS_PER_DAY):
         logger.warning('Sin cupo diario de Gemini: no se llama a %s.', model)
         raise AIQuotaError('Se llegó al tope diario de llamadas a Gemini')

@@ -16,6 +16,7 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.contrib.auth.views import LogoutView
+from django.http import HttpResponse
 from django.urls import path, include
 from oauth2_provider import urls as oauth2_urls
 from recetas.oauth import IntrospectTokenView, LoginView
@@ -43,7 +44,14 @@ router.register(r'shopping-recipes', ShoppingListRecipeViewSet, basename='shoppi
 
 oauth_patterns = (oauth2_urls.base_urlpatterns, oauth2_urls.app_name)
 
+
+def ping(request):
+    """Mantiene despierta la instancia (Cloud Scheduler). No toca la base, así Neon puede dormir."""
+    return HttpResponse('ok', content_type='text/plain')
+
+
 urlpatterns = [
+    path('api/ping/', ping, name='ping'),
     path('admin/', admin.site.urls),
     # OAuth del conector de Claude: authorize, token, revoke e introspect bajo /o/, la metadata
     # (RFC 8414) en la raíz, y el login propio. Sin las vistas de gestión de apps ni OIDC.
