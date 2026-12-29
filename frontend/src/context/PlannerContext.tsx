@@ -3,7 +3,9 @@ import { MealPlan, ShoppingListItem, ShoppingListRecipe, ShoppingRecipeEntry, Re
 import { useApp } from './AppContext';
 import { getRecipeImage } from '../utils';
 import { addWeeks, getCurrentMonday } from '../utils/dates';
+import { syncPlan } from '../utils/planSync';
 import {
+    ApiError,
     getWeekPlans,
     createMealPlan,
     deleteMealPlan,
@@ -225,29 +227,35 @@ export const PlannerProvider = ({ children }: { children: React.ReactNode }) => 
     const savePlan = useCallback(async (): Promise<boolean> => {
         setIsSaving(true);
         try {
-            // 1. Delete removed plans
-            const deletePromises = Array.from(removedIds).map(id => deleteMealPlan(id));
-            await Promise.all(deletePromises);
-
-            // 2. Create new plans from drafts
-            const createPromises = Object.values(draftSlots).map(slot =>
-                createMealPlan({
-                    date: slot.date,
-                    meal_type: slot.meal_type,
-                    recipe: slot.recipeUuid,
-                })
-            );
-            await Promise.all(createPromises);
-
-            // 3. Refresh from server
-            await fetchPlans();
-            return true;
+            const { ok, deletedIds, created, savedKeys } = await syncPlan({
+                serverPlans, draftSlots, removedIds,
+                create: slot => createMealPlan({ date: slot.date, meal_type: slot.meal_type, recipe: slot.recipeUuid }),
+                remove: async id => {
+                    try {
+                        await deleteMealPlan(id);
+                    } catch (e) {
+                        if (!(e instanceof ApiError && e.status === 404)) throw e; // ya no estaba
+                    }
+                },
+            });
+            if (ok) {
+                await fetchPlans();
+                return true;
+            }
+            // Falló una parte: lo que sí se hizo sale de los pendientes, así reintentar no lo repite.
+            const deleted = new Set(deletedIds);
+            setServerPlans(prev => [...prev.filter(p => !deleted.has(p.id)), ...created]);
+            setRemovedIds(prev => new Set([...prev].filter(id => !deleted.has(id))));
+            setDraftSlots(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => !savedKeys.includes(key))));
+            // Un pedido que se cortó pudo haberse guardado igual: se mira cómo quedó el backend.
+            await pullPlans().catch(() => {});
+            return false;
         } catch {
             return false;
         } finally {
             setIsSaving(false);
         }
-    }, [removedIds, draftSlots, fetchPlans]);
+    }, [serverPlans, removedIds, draftSlots, fetchPlans, pullPlans]);
 
     // --- Helpers: merged view ---
 

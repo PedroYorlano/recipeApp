@@ -13,7 +13,9 @@ from django.http import HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
-from oauth2_provider.models import get_application_model
+from oauth2_provider.models import (
+    get_access_token_model, get_application_model, get_grant_model, get_refresh_token_model,
+)
 from oauth2_provider.oauth2_validators import validate_resource_as_url_prefix
 from oauth2_provider.views import IntrospectTokenView as DOTIntrospectTokenView
 from rest_framework.throttling import SimpleRateThrottle
@@ -36,6 +38,14 @@ def validate_resource(request_uri, audiences):
         and any(isinstance(a, str) and a.rstrip('/') == mcp for a in audiences)
         and urlparse(request_uri).path.startswith('/api/')
     )
+
+
+def revoke_oauth_tokens(user):
+    """Desconecta a Claude de la cuenta (al cambiar la contraseña). Para volver a usarlo hay que autorizarlo de nuevo."""
+    get_grant_model().objects.filter(user=user).delete()
+    for token in get_refresh_token_model().objects.filter(user=user, revoked__isnull=True):
+        token.revoke()
+    get_access_token_model().objects.filter(user=user).delete()
 
 
 class LoginRateThrottle(SimpleRateThrottle):

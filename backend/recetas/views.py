@@ -29,7 +29,7 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.generics import RetrieveAPIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle, UserRateThrottle
+from rest_framework.throttling import BaseThrottle, ScopedRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -37,9 +37,10 @@ from .drafts import claim_draft, draft_key
 from .explore import MAX_PAGES, PAGE_SIZE, publish_missing, ranked_ids, save_copy, with_social
 from .models import (
     OTP_TTL, Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, MealPlan, PasswordResetOTP,
-    PendingRegistration, Recipe, ShoppingListItem, ShoppingListRecipe, UserUsage,
+    PendingRegistration, Recipe, SentEmail, ShoppingListItem, ShoppingListRecipe, UserUsage,
 )
 from .net import FetchError, fetch_public
+from .oauth import revoke_oauth_tokens
 from .serializers import (
     AddShoppingRecipesSerializer, CategorySerializer, MealPlanSerializer, RecipeSerializer, ShoppingListItemSerializer,
     ShoppingListRecipeSerializer,
@@ -155,6 +156,10 @@ def run_ai_import(request, key, extract, failure_message, failure_status=status.
             # Falló: el próximo intento arranca de cero.
             ImportDraft.objects.filter(pk=draft.pk).delete()
     return Response({'message': 'Receta importada', 'recipe': recipe}, status=status.HTTP_201_CREATED)
+
+
+MAX_URL_CHARS = Recipe._meta.get_field('original_url').max_length
+URL_TOO_LONG = 'El link es demasiado largo.'  # se avisa antes de gastar la importación: no se podría guardar
 
 
 def is_allowed_video_url(url):
@@ -354,12 +359,25 @@ def generate_otp():
     return f'{secrets.randbelow(1_000_000):06d}'
 
 
-def send_code(email, subject, body):
+EMAIL_LIMIT_MESSAGE = 'Ya pediste un código hace poco. Esperá un minuto y, si no te llega, probá más tarde.'
+EMAIL_FAILED_MESSAGE = 'No pudimos mandarte el mail. Probá de nuevo en un rato.'
+
+
+def reserve_email(request, email):
+    """Reserva un envío para esa casilla, o None si se pasó de los topes (SentEmail)."""
+    return SentEmail.try_reserve(email, (BaseThrottle().get_ident(request) or '')[:64])
+
+
+def send_code(reservation, subject, body):
+    """Manda el código a la casilla reservada. Si falla, devuelve False y libera la reserva para poder reintentar."""
     try:
         send_mail(subject=subject, message=body, from_email=settings.DEFAULT_FROM_EMAIL,
-                  recipient_list=[email], fail_silently=False)
+                  recipient_list=[reservation.email], fail_silently=False)
+        return True
     except Exception:
         logger.exception('No se pudo mandar el mail "%s"', subject)
+        reservation.delete()
+        return False
 
 
 def check_otp(record, code):
@@ -425,6 +443,9 @@ class RegisterView(AuthView):
         if others.exists():
             return error('Este nombre de usuario ya está en uso.')
 
+        reservation = reserve_email(request, email)
+        if not reservation:
+            return error(EMAIL_LIMIT_MESSAGE, status.HTTP_429_TOO_MANY_REQUESTS)
         otp_code = generate_otp()
         PendingRegistration.objects.update_or_create(
             email=email,
@@ -436,10 +457,11 @@ class RegisterView(AuthView):
                 'expires_at': timezone.now() + OTP_TTL,
             },
         )
-        send_code(
-            email, 'Código de verificación - Pizca',
+        if not send_code(
+            reservation, 'Código de verificación - Pizca',
             f'Tu código para registrarte en Pizca es: {otp_code}\n\nVence en 10 minutos.',
-        )
+        ):
+            return error(EMAIL_FAILED_MESSAGE, status.HTTP_503_SERVICE_UNAVAILABLE)
         return Response({'message': 'Te mandamos un código por mail.', 'email': email})
 
 
@@ -490,14 +512,20 @@ class RegisterResendView(AuthView):
         if not pending:
             return error('No hay un registro pendiente para este correo.')
 
-        pending.otp_code = generate_otp()
+        reservation = reserve_email(request, pending.email)
+        if not reservation:
+            return error(EMAIL_LIMIT_MESSAGE, status.HTTP_429_TOO_MANY_REQUESTS)
+        otp_code = generate_otp()
+        # Se guarda recién si el mail salió: si no, el código anterior sigue sirviendo.
+        if not send_code(
+            reservation, 'Nuevo código de verificación - Pizca',
+            f'Tu nuevo código es: {otp_code}\n\nVence en 10 minutos.',
+        ):
+            return error(EMAIL_FAILED_MESSAGE, status.HTTP_503_SERVICE_UNAVAILABLE)
+        pending.otp_code = otp_code
         pending.attempts = 0
         pending.expires_at = timezone.now() + OTP_TTL
         pending.save(update_fields=['otp_code', 'attempts', 'expires_at'])
-        send_code(
-            pending.email, 'Nuevo código de verificación - Pizca',
-            f'Tu nuevo código es: {pending.otp_code}\n\nVence en 10 minutos.',
-        )
         return Response({'message': 'Te mandamos un código nuevo.'})
 
 
@@ -507,17 +535,21 @@ class PasswordResetRequestView(AuthView):
         if not email:
             return error('El email es requerido.')
 
-        # Misma respuesta exista o no la cuenta: no se revela qué mails están registrados.
+        # Misma respuesta exista o no la cuenta, y también si el mail falla o se pasó del tope: no se
+        # revela qué mails están registrados. En esos casos el código anterior sigue sirviendo.
         user = User.objects.filter(email__iexact=email).first()
-        if user:
-            PasswordResetOTP.objects.filter(user=user).delete()
-            otp = PasswordResetOTP.objects.create(
-                user=user, otp_code=generate_otp(), expires_at=timezone.now() + OTP_TTL,
-            )
-            send_code(
-                user.email, 'Restablecer contraseña - Pizca',
-                f'Hola {user.username},\n\nPediste restablecer tu contraseña. Tu código es: {otp.otp_code}\n\nVence en 10 minutos.',
-            )
+        reservation = reserve_email(request, clean_email(user.email)) if user else None
+        if reservation:
+            otp_code = generate_otp()
+            if send_code(
+                reservation, 'Restablecer contraseña - Pizca',
+                f'Hola {user.username},\n\nPediste restablecer tu contraseña. Tu código es: {otp_code}\n\nVence en 10 minutos.',
+            ):
+                with transaction.atomic():
+                    PasswordResetOTP.objects.filter(user=user).delete()
+                    PasswordResetOTP.objects.create(
+                        user=user, otp_code=otp_code, expires_at=timezone.now() + OTP_TTL,
+                    )
         return Response({
             'message': 'Si el correo está registrado, te llega un código para restablecer la contraseña.',
             'email': email,
@@ -544,9 +576,12 @@ class PasswordResetVerifyView(AuthView):
         if pwd_error:
             return error(pwd_error)
 
-        user.set_password(new_password)
-        user.save(update_fields=['password'])
-        PasswordResetOTP.objects.filter(user=user).delete()
+        # Los JWT de la app dejan de servir solos (CHECK_REVOKE_TOKEN); los de Claude hay que revocarlos.
+        with transaction.atomic():
+            user.set_password(new_password)
+            user.save(update_fields=['password'])
+            PasswordResetOTP.objects.filter(user=user).delete()
+            revoke_oauth_tokens(user)
         return Response({'message': 'Contraseña restablecida con éxito.'})
 
 
@@ -685,6 +720,8 @@ def import_recipe_view(request):
         return error('Falta el link del video.')
     if not is_allowed_video_url(url):
         return error('Solo se pueden importar videos de YouTube, TikTok, Instagram y Facebook.')
+    if len(url) > MAX_URL_CHARS:
+        return error(URL_TOO_LONG)
 
     return run_ai_import(request, draft_key('video', [url.encode()]), lambda: extract_from_video(url), VIDEO_FAILURE)
 
@@ -741,7 +778,7 @@ def import_collection_item_view(request):
     url = str(request.data.get('url') or '').strip()
     if not url:
         return error('Falta el link del video.')
-    if not is_allowed_video_url(url) or len(url) > Recipe._meta.get_field('original_url').max_length:
+    if not is_allowed_video_url(url) or len(url) > MAX_URL_CHARS:
         return error('Link de video inválido.')
     category = request.data.get('category')
     categories = []
@@ -830,6 +867,8 @@ def import_recipe_from_web_view(request):
         return error('Falta el link.')
     if urlparse(url).scheme != 'https':
         return error('Solo se permiten links con HTTPS.')
+    if len(url) > MAX_URL_CHARS:
+        return error(URL_TOO_LONG)
 
     def extract():
         html = fetch_public(url, MAX_WEB_PAGE_BYTES, schemes=('https',))

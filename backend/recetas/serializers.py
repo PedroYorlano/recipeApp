@@ -9,6 +9,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 
+from .explore import publish_missing
 from .images import InvalidImage, image_from_base64, image_from_url
 from .models import Category, Favorite, Ingredient, MealPlan, Recipe, ShoppingListItem, ShoppingListRecipe, Step, UserUsage
 from .units import preferred_unit
@@ -276,6 +277,12 @@ class RecipeSerializer(serializers.ModelSerializer):
                 instance.steps.exclude(id__in=[step.id for step in to_update]).delete()
                 Step.objects.bulk_update(to_update, ['order', 'instruction'])
                 Step.objects.bulk_create(to_create)
+
+            # Si le sacaron algo de lo que pide Explorar, deja de estar publicada (el link sigue andando).
+            # Se lee de nuevo: `instance` puede traer precargados los ingredientes y pasos de antes.
+            if instance.published_at and publish_missing(Recipe.objects.get(pk=instance.pk)):
+                instance.published_at = None
+                instance.save(update_fields=['published_at'])
 
         return instance
 

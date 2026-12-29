@@ -8,6 +8,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "httpx>=0.28,<1",
     "uvicorn>=0.30",
+    "tzdata",  # zoneinfo en sistemas sin base de zonas horarias (Windows)
 ]
 
 [project.optional-dependencies]

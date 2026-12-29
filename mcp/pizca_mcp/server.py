@@ -5,9 +5,10 @@ la base, así cada uno ve y modifica solo lo suyo.
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
@@ -121,10 +122,18 @@ def _receta(r: dict) -> dict:
     }
 
 
+# La misma del backend (TIME_ZONE). Cloud Run corre en UTC: ahí, desde las 21 ya es el día siguiente.
+ZONA = ZoneInfo('America/Argentina/Buenos_Aires')
+
+
+def _hoy() -> date:
+    return datetime.now(ZONA).date()
+
+
 def _lunes(semana: str | None) -> str:
     """Cualquier fecha AAAA-MM-DD (o nada = hoy) → el lunes de esa semana."""
     try:
-        dia = date.fromisoformat(semana) if semana else date.today()
+        dia = date.fromisoformat(semana) if semana else _hoy()
     except ValueError as exc:
         raise PizcaError(f'Fecha inválida: "{semana}". Usá AAAA-MM-DD.') from exc
     return (dia - timedelta(days=dia.weekday())).isoformat()

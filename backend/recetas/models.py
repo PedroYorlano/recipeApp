@@ -2,6 +2,7 @@ import logging
 import uuid
 from datetime import timedelta
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.db import models, transaction
 from django.db.models import F, Q
@@ -46,7 +47,7 @@ class Recipe(models.Model):
     description = models.TextField(blank=True, null=True)
     categories = models.ManyToManyField(Category, related_name='recipes', blank=True)
     image = models.ImageField(upload_to='recipes/%Y/%m', blank=True, null=True)
-    original_url = models.URLField(blank=True, null=True)
+    original_url = models.URLField(max_length=2000, blank=True, null=True)  # con parámetros pasan fácil de 200
     servings = models.PositiveIntegerField(blank=True, null=True)
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='recipes') 
     # is_public: se ve por link (/receta/<uuid>). published_at: además aparece en Explorar.
@@ -353,3 +354,39 @@ class PasswordResetOTP(OTPMixin):
 
     def __str__(self):
         return f"Reset OTP for {self.user.username}"
+
+
+class SentEmail(models.Model):
+    """
+    Códigos mandados por mail en las últimas 24 h. Frena que alguien llene una casilla ajena o gaste
+    el cupo diario del proveedor. Va en la base porque el caché de los throttles es por proceso.
+    """
+    email = models.EmailField(db_index=True)
+    ip = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    @classmethod
+    def try_reserve(cls, email, ip):
+        """Reserva un envío y lo devuelve, o None si se pasó algún tope."""
+        now = timezone.now()
+        today = GlobalUsage.get_today()
+        with transaction.atomic():
+            # Una fila que comparten todos: dos pedidos a la vez cuentan de a uno.
+            GlobalUsage.objects.select_for_update().get(pk=today.pk)
+            cls.objects.filter(created_at__lt=now - timedelta(days=1)).delete()
+            to_address = cls.objects.filter(email=email)
+            cooldown = timedelta(seconds=settings.PIZCA_EMAIL_COOLDOWN_SECONDS)
+            if to_address.filter(created_at__gt=now - cooldown).exists():
+                return None
+            if (
+                to_address.count() >= settings.PIZCA_MAX_EMAILS_PER_ADDRESS_PER_DAY
+                or cls.objects.filter(ip=ip).count() >= settings.PIZCA_MAX_EMAILS_PER_IP_PER_DAY
+            ):
+                return None
+            if cls.objects.count() >= settings.PIZCA_MAX_EMAILS_PER_DAY:
+                logger.error('Se llegó al tope diario de mails (%s)', settings.PIZCA_MAX_EMAILS_PER_DAY)
+                return None
+            return cls.objects.create(email=email, ip=ip)
+
+    def __str__(self):
+        return f"{self.email} ({self.created_at})"

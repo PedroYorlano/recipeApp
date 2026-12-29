@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -105,6 +106,16 @@ def test_importar_video_devuelve_borrador(api):
     assert draft['pasos'] == ['A', 'B']
     assert draft['link_original'] == 'https://www.instagram.com/reel/abc/'
     assert draft['imagen_url'] == 'https://img.test/x.jpg'
+
+
+def test_hoy_es_el_de_argentina(monkeypatch):
+    class Reloj(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 16, 1, 0, tzinfo=timezone.utc).astimezone(tz)  # domingo 15, 22 hs
+
+    monkeypatch.setattr(server, 'datetime', Reloj)
+    assert server._lunes(None) == '2026-11-09'
 
 
 def test_lunes():

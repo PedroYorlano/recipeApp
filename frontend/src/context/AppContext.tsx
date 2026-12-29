@@ -214,8 +214,11 @@ export const AppProvider = ({ children }: { children: React.ReactNode }) => {
     }, []);
 
     const saveRecipe = useCallback(async (recipe: Recipe) => {
-        await saveRecipeService(recipe);
+        const saved = await saveRecipeService(recipe);
         setFormModalVisible(false);
+        if (recipe.published_at && !saved.published_at) {
+            notify('Salió de Explorar', 'Para estar publicada necesita foto, descripción, ingredientes y pasos. Completala y volvé a publicarla.');
+        }
         fetchRecipes();
     }, [fetchRecipes]);
 

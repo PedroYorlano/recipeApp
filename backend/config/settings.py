@@ -207,6 +207,9 @@ SIMPLE_JWT = {
     'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
     'ROTATE_REFRESH_TOKENS': True,       # Emite nuevo refresh en cada uso
     'BLACKLIST_AFTER_ROTATION': False,
+    # Cambiar la contraseña cierra las sesiones abiertas: el token lleva una huella de la contraseña.
+    'CHECK_REVOKE_TOKEN': True,
+    'TOKEN_REFRESH_SERIALIZER': 'recetas.authentication.PizcaTokenRefreshSerializer',
 }
 
 # --- OAuth: Django como servidor de autorización del MCP remoto ---
@@ -289,7 +292,14 @@ EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
 EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
 EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
 EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
-DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='Pizca <hola@pizca.app>')
+# Sin esto, un SMTP colgado deja al pedido esperando sin límite (el --timeout de gunicorn no corta hilos).
+EMAIL_TIMEOUT = config('EMAIL_TIMEOUT', default=10, cast=int)
+DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='Pizca <hola@pizca-recetas.com>')
+# Topes de códigos por mail en las últimas 24 h (ver SentEmail). El plan gratis de Resend da 100 por día.
+PIZCA_EMAIL_COOLDOWN_SECONDS = 50        # Entre dos mails a la misma casilla (la app espera 60)
+PIZCA_MAX_EMAILS_PER_ADDRESS_PER_DAY = 10
+PIZCA_MAX_EMAILS_PER_IP_PER_DAY = 20
+PIZCA_MAX_EMAILS_PER_DAY = config('PIZCA_MAX_EMAILS_PER_DAY', default=90, cast=int)
 
 
 # --- Logs ---

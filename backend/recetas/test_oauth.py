@@ -12,7 +12,7 @@ from django.core.management import call_command
 from django.test import TestCase, override_settings
 from oauth2_provider.models import get_application_model
 
-from .models import Recipe
+from .models import PasswordResetOTP, Recipe
 
 Application = get_application_model()
 
@@ -92,6 +92,22 @@ class FlujoOAuthTests(TestCase):
         r = self.client.get('/api/recetas/', HTTP_AUTHORIZATION=f"Bearer {tokens['access_token']}")
         self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual([x['title'] for x in r.json()['results']], ['Tortilla de Ana'])
+
+    def test_cambiar_la_contrasena_desconecta_a_claude(self):
+        self.client.force_login(self.ana)
+        tokens = self.autorizar()
+        self.client.logout()
+        otp = PasswordResetOTP.objects.create(user=self.ana, otp_code='123456')
+        r = self.client.post('/api/password-reset/verify/', {
+            'email': self.ana.email, 'otp_code': otp.otp_code, 'new_password': 'otra-clave-larga-7',
+        })
+        self.assertEqual(r.status_code, 200, r.content)
+        r = self.client.get('/api/recetas/', HTTP_AUTHORIZATION=f"Bearer {tokens['access_token']}")
+        self.assertEqual(r.status_code, 401)
+        r = self.client.post('/o/token/', {
+            'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'client_id': self.claude.client_id,
+        })
+        self.assertEqual(r.status_code, 400)
 
     def test_token_para_otro_recurso_no_entra_a_la_api(self):
         self.client.force_login(self.ana)

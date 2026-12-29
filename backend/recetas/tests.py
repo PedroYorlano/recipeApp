@@ -21,7 +21,7 @@ from .explore import spread_authors
 from .images import InvalidImage, image_from_base64, image_from_url, process_image
 from .models import (
     Category, ExploreSeen, Favorite, GlobalUsage, ImportDraft, Ingredient, IngredientAisle, MealPlan, PasswordResetOTP, PendingRegistration, Recipe,
-    ShoppingListItem, ShoppingListRecipe, Step, UserIngredientAisle, UserUsage,
+    SentEmail, ShoppingListItem, ShoppingListRecipe, Step, UserIngredientAisle, UserUsage,
 )
 from .net import FetchError, fetch_public
 from .shopping import consolidate, format_quantity, learn_from_recipe, normalize_name, parse_quantity, resolve_aisles
@@ -208,6 +208,26 @@ class ShoppingListTests(TestCase):
     def test_no_se_puede_marcar_como_manual_desde_afuera(self):
         r = self.client.post('/api/shopping/', {'week_start': '2026-11-09', 'ingredient_name': 'x', 'is_manual': False}, format='json')
         self.assertTrue(r.data['is_manual'])
+
+
+class LinkLargoTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.client.force_authenticate(User.objects.create_user('lola', 'lola@example.com', 'contraseña-segura'))
+
+    def test_guarda_links_con_muchos_parametros(self):
+        url = 'https://www.tiktok.com/@a/video/1?x=' + 'a' * 800
+        r = self.client.post('/api/recetas/', {'title': 'Torta', 'ingredients': [], 'steps': [], 'original_url': url}, format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(Recipe.objects.get().original_url, url)
+
+    @mock.patch('recetas.views.run_ai_import')
+    def test_un_link_que_no_se_podria_guardar_no_gasta_importacion(self, run):
+        url = 'https://www.tiktok.com/@a/video/1?x=' + 'a' * 2000
+        for path in ('/api/importar/', '/api/importar-web/'):
+            self.assertEqual(self.client.post(path, {'url': url}, format='json').status_code, 400)
+        run.assert_not_called()
 
 
 class NotFoundTests(TestCase):
@@ -541,6 +561,95 @@ class OtpTests(TestCase):
         self.assertEqual(r.status_code, 200, r.content)
         return PendingRegistration.objects.get(email='gabi@example.com')
 
+    def pasa_el_tiempo(self, **delta):
+        """Envejece los mails mandados, para no chocar con la espera entre dos a la misma casilla."""
+        for sent in SentEmail.objects.all():
+            SentEmail.objects.filter(pk=sent.pk).update(created_at=sent.created_at - timedelta(**(delta or {'minutes': 2})))
+
+    def pedir_reset(self, email='ines@example.com'):
+        cache.clear()  # acá se prueban los topes de mails, no el throttle por minuto
+        return self.client.post('/api/password-reset/request/', {'email': email}, format='json')
+
+    def test_espera_entre_dos_mails_a_la_misma_casilla(self):
+        pending = self.register()
+        r = self.client.post('/api/register/resend/', {'email': 'gabi@example.com'}, format='json')
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(PendingRegistration.objects.get().otp_code, pending.otp_code)
+        self.pasa_el_tiempo()
+        r = self.client.post('/api/register/resend/', {'email': 'gabi@example.com'}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(PendingRegistration.objects.get().otp_code, mail.outbox[1].body)
+
+    def test_reset_pasado_de_topes_responde_igual_y_no_pisa_el_codigo(self):
+        User.objects.create_user('ines', 'ines@example.com', 'contraseña-segura')
+        primero = self.pedir_reset()
+        otp = PasswordResetOTP.objects.get()
+        segundo = self.pedir_reset()
+        self.assertEqual((segundo.status_code, segundo.data), (primero.status_code, primero.data))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(PasswordResetOTP.objects.get().pk, otp.pk)
+
+    @override_settings(PIZCA_MAX_EMAILS_PER_ADDRESS_PER_DAY=2)
+    def test_tope_diario_por_casilla(self):
+        User.objects.create_user('ines', 'ines@example.com', 'contraseña-segura')
+        for _ in range(4):
+            self.pedir_reset()
+            self.pasa_el_tiempo()
+        self.assertEqual(len(mail.outbox), 2)
+        self.pasa_el_tiempo(days=1)
+        self.pedir_reset()
+        self.assertEqual(len(mail.outbox), 3)
+        self.assertEqual(SentEmail.objects.count(), 1)  # los viejos se borran
+
+    def test_tope_diario_por_ip_y_global(self):
+        for n in range(3):
+            User.objects.create_user(f'u{n}', f'u{n}@example.com', 'contraseña-segura')
+        for tope in ('PIZCA_MAX_EMAILS_PER_IP_PER_DAY', 'PIZCA_MAX_EMAILS_PER_DAY'):
+            with self.subTest(tope), override_settings(**{tope: 2}):
+                SentEmail.objects.all().delete()
+                mail.outbox.clear()
+                for n in range(3):
+                    self.pedir_reset(f'u{n}@example.com')
+                self.assertEqual(len(mail.outbox), 2)
+
+    def test_si_el_mail_falla_se_avisa_y_se_puede_reintentar(self):
+        payload = {'username': 'gabi', 'email': 'gabi@example.com', 'password': 'una-clave-larga-9'}
+        with mock.patch('recetas.views.send_mail', side_effect=OSError('smtp caído')):
+            r = self.client.post('/api/register/', payload, format='json')
+        self.assertEqual(r.status_code, 503)
+        self.assertFalse(SentEmail.objects.exists())
+        self.assertEqual(self.client.post('/api/register/', payload, format='json').status_code, 200)
+
+    def test_si_falla_el_reenvio_el_codigo_anterior_sirve(self):
+        pending = self.register()
+        self.pasa_el_tiempo()
+        with mock.patch('recetas.views.send_mail', side_effect=OSError('smtp caído')):
+            r = self.client.post('/api/register/resend/', {'email': 'gabi@example.com'}, format='json')
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(PendingRegistration.objects.get().otp_code, pending.otp_code)
+
+    def test_cambiar_la_contrasena_cierra_las_sesiones(self):
+        User.objects.create_user('ines', 'ines@example.com', 'contraseña-segura')
+        login = {'username': 'ines', 'password': 'contraseña-segura'}
+        viejo = self.client.post('/api/token/', login, format='json').data
+        # Antes del cambio se renueva normalmente, y lo renovado sirve.
+        nuevo = self.client.post('/api/token/refresh/', {'refresh': viejo['refresh']}, format='json').data
+        self.assertEqual(self.client.get('/api/me/', HTTP_AUTHORIZATION=f'Bearer {nuevo["access"]}').status_code, 200)
+
+        self.pedir_reset()
+        r = self.client.post('/api/password-reset/verify/', {
+            'email': 'ines@example.com', 'otp_code': PasswordResetOTP.objects.get().otp_code,
+            'new_password': 'otra-clave-larga-7',
+        }, format='json')
+        self.assertEqual(r.status_code, 200)
+        for tokens in (viejo, nuevo):
+            self.assertEqual(self.client.get('/api/me/', HTTP_AUTHORIZATION=f'Bearer {tokens["access"]}').status_code, 401)
+            self.assertEqual(self.client.post('/api/token/refresh/', {'refresh': tokens['refresh']}, format='json').status_code, 401)
+
+        ahora = self.client.post('/api/token/', {**login, 'password': 'otra-clave-larga-7'}, format='json').data
+        self.assertEqual(self.client.get('/api/me/', HTTP_AUTHORIZATION=f'Bearer {ahora["access"]}').status_code, 200)
+
     def test_registro_completo(self):
         pending = self.register()
         self.assertIn(pending.otp_code, mail.outbox[0].body)
@@ -550,6 +659,7 @@ class OtpTests(TestCase):
 
     def test_registro_pisado_por_otro_no_se_puede_verificar(self):
         self.register()
+        self.pasa_el_tiempo()
         # Otra persona repite el registro con el mismo mail y su propia contraseña.
         self.client.post('/api/register/', {'username': 'intruso', 'email': 'gabi@example.com', 'password': 'clave-del-intruso-4'}, format='json')
         pending = PendingRegistration.objects.get(email='gabi@example.com')
@@ -1122,6 +1232,17 @@ class ExploreTests(TestCase):
         self.client.patch(f'/api/recetas/{mia.pk}/', {'published_at': timezone.now().isoformat()}, format='json')
         mia.refresh_from_db()
         self.assertIsNone(mia.published_at)
+
+    def test_editar_una_publicada(self):
+        recipe = self.make_recipe(self.beto)
+        url = f'/api/recetas/{recipe.pk}/'
+        r = self.client.patch(url, {'title': 'Otro nombre', 'steps': [{'order': 1, 'instruction': 'Hornear.'}]}, format='json')
+        self.assertIsNotNone(r.data['published_at'])  # sigue completa
+        r = self.client.patch(url, {'steps': []}, format='json')
+        self.assertIsNone(r.data['published_at'])
+        recipe.refresh_from_db()
+        self.assertIsNone(recipe.published_at)
+        self.assertTrue(recipe.is_public)  # el link sigue andando
 
     def test_dejar_de_compartir_la_saca_de_explorar(self):
         recipe = self.make_recipe(self.beto)
