@@ -1,9 +1,10 @@
 import '../global.css';
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { View, ActivityIndicator, Platform } from 'react-native';
 import { Slot, useRouter, useSegments, useRootNavigationState } from 'expo-router';
 import { AppProvider, useApp, CreateMode } from '../src/context/AppContext';
 import { DialogHost } from '../src/components/ui/DialogHost';
+import { IosPwaInsets } from '../src/components/IosPwaInsets';
 import { PlannerProvider } from '../src/context/PlannerContext';
 import { CreateMenuModal } from '../src/components/CreateMenuModal';
 import { RecipeFormModal } from '../src/components/recipes/RecipeFormModal';
@@ -11,6 +12,9 @@ import * as Linking from 'expo-linking';
 import Head from 'expo-router/head';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { PENDING_IMPORT_KEY, importModeForUrl } from '../src/utils/shareImport';
+import { PENDING_SAVE_KEY } from '../src/hooks/useSaveSharedRecipe';
+import { saveSharedRecipeService } from '../src/services/api';
+import { getErrorMessage, notify } from '../src/utils/dialogs';
 import { useFonts } from 'expo-font';
 import { Ranchers_400Regular } from '@expo-google-fonts/ranchers';
 import {
@@ -28,7 +32,7 @@ const MainLayout = () => {
     isCreateMenuVisible, setCreateMenuVisible,               // Para Modales
     formModalVisible, setFormModalVisible,
     editingRecipe, setEditingRecipe, saveRecipe, importRecipeAI, categories,
-    setCreateMode, setInitialImportUrl
+    setCreateMode, setInitialImportUrl, fetchRecipes,
   } = useApp();
 
   const [fontsLoaded, fontError] = useFonts({
@@ -77,6 +81,24 @@ const MainLayout = () => {
       .catch(() => {});
   }, [isAuthenticated, setCreateMode, setInitialImportUrl, setFormModalVisible]);
 
+  // "Guardar en Pizca" desde una receta compartida sin sesión: se guarda apenas el usuario entra.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    AsyncStorage.getItem(PENDING_SAVE_KEY)
+      .then(async (uuid) => {
+        if (!uuid) return;
+        await AsyncStorage.removeItem(PENDING_SAVE_KEY);
+        try {
+          const copy = await saveSharedRecipeService(uuid);
+          fetchRecipes();
+          notify('Guardada en tu recetario', `"${copy.title}" ya está en tus recetas.`, undefined, 'success');
+        } catch (e) {
+          notify('Error', getErrorMessage(e, 'No pudimos guardar la receta.'), undefined, 'error');
+        }
+      })
+      .catch(() => {});
+  }, [isAuthenticated, fetchRecipes]);
+
   const segments = useSegments();
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
@@ -115,11 +137,25 @@ const MainLayout = () => {
   }, [isAuthenticated, isAuthLoading, segments, rootNavigationState, router]);
 
   // 3. Lógica del Menú Flotante
-  const handleMenuSelect = (option: CreateMode) => {
-    setCreateMenuVisible(false);
+  const openForm = (option: CreateMode) => {
     setCreateMode(option);
     setEditingRecipe(null);
     setFormModalVisible(true);
+  };
+
+  // En la PWA de iPhone, la barra de estado toma el color de lo que haya arriba al abrir el form:
+  // si el fondo oscuro del menú todavía se está yendo, queda gris. En web se abre recién cuando el
+  // menú terminó de cerrarse.
+  const pendingCreateMode = useRef<CreateMode | null>(null);
+  const handleMenuSelect = (option: CreateMode) => {
+    setCreateMenuVisible(false);
+    if (Platform.OS === 'web') pendingCreateMode.current = option;
+    else openForm(option);
+  };
+  const handleMenuDismiss = () => {
+    const option = pendingCreateMode.current;
+    pendingCreateMode.current = null;
+    if (option) openForm(option);
   };
 
   // 4. Renderizado: Loading o App + Modales
@@ -141,6 +177,7 @@ const MainLayout = () => {
         visible={isCreateMenuVisible}
         onClose={() => setCreateMenuVisible(false)}
         onSelect={handleMenuSelect}
+        onDismiss={handleMenuDismiss}
       />
 
       <RecipeFormModal
@@ -170,7 +207,9 @@ export default function RootLayout() {
         <title>Pizca</title>
       </Head>
       <PlannerProvider>
-        <MainLayout />
+        <IosPwaInsets>
+          <MainLayout />
+        </IosPwaInsets>
       </PlannerProvider>
     </AppProvider>
   );

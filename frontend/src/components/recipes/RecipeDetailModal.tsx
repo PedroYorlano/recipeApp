@@ -1,22 +1,30 @@
 import * as Linking from 'expo-linking';
 import React, { useEffect, useMemo, useState } from 'react';
-import { Image, Modal, Platform, ScrollView, Share, TouchableOpacity, View } from 'react-native';
+import { Image, Modal, ScrollView, TouchableOpacity, View } from 'react-native';
 import { Text } from '../ui/Typography';
 import { Recipe } from '../../types';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { formatQuantity, scaleQuantity, getRecipeImage } from '../../utils';
+import { toGrams } from '../../utils/units';
 import { useApp } from '../../context/AppContext';
-import { Share as ShareIcon, Pencil, Trash2, X, Plus, Minus, ExternalLink, Heart, Users, ArrowLeft, Play, ChevronRight, Check, CalendarPlus } from 'lucide-react-native';
+import { Share as ShareIcon, Pencil, Trash2, X, Plus, Minus, ExternalLink, Heart, Users, ArrowLeft, Play, ChevronRight, Check, ShoppingBasket, Compass } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RecipeCover } from '../brand/RecipeCover';
 import { ICONS } from '../../constants/brand';
 import { Button } from '../ui/Button';
-import { AddToWeekSheet } from '../planner/AddToWeekSheet';
+import { PullToRefresh } from '../ui/PullToRefresh';
+import { AddToShoppingSheet } from '../planner/AddToShoppingSheet';
 import { CookingModeModal, CookingIngredient } from './CookingModeModal';
 import { detectTimers } from '../../utils/cooking';
 import { notify, confirmAction, getErrorMessage, closeDialogOr } from '../../utils/dialogs';
-import { setRecipePublicService } from '../../services/api';
-import { getShareUrl } from '../../constants';
+import { setRecipePublicService, unpublishRecipeService } from '../../services/api';
+import { shareRecipeLink } from '../../utils/shareRecipe';
+import { PublishSheet } from './PublishSheet';
 import { DialogHost } from '../ui/DialogHost';
+
+type Measure = 'volume' | 'grams';
+// Tazas o gramos: se recuerda para todas las recetas.
+const MEASURE_KEY = 'pizca.measure';
 
 interface Props {
   visible: boolean;
@@ -28,10 +36,27 @@ interface Props {
 
 /** Modal de detalle de una receta propia (con favoritos, compartir, editar y borrar). */
 export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }: Props) => {
-  const { toggleFavorite, markRecipePublic } = useApp();
-  const [addingToWeek, setAddingToWeek] = useState(false);
+  const { toggleFavorite, markRecipePublic, patchRecipe } = useApp();
+  const [addingToShopping, setAddingToShopping] = useState(false);
+  const [shoppingServings, setShoppingServings] = useState(1);
+  const [publishing, setPublishing] = useState(false);
 
   if (!recipe) return null;
+
+  const handleUnpublish = async () => {
+    if (!recipe.id) return;
+    const ok = await confirmAction({
+      title: 'Dejar de publicar',
+      message: 'Sale de Explorar. Quienes ya la guardaron conservan su copia, y el link sigue andando.',
+      confirmText: 'Sacar de Explorar',
+    });
+    if (!ok) return;
+    try {
+      patchRecipe(await unpublishRecipeService(recipe.id));
+    } catch (e) {
+      notify('Error', getErrorMessage(e, 'No pudimos sacarla de Explorar.'));
+    }
+  };
 
   const handleShare = async () => {
     if (!recipe.uuid || !recipe.id) return;
@@ -40,7 +65,7 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
     if (!recipe.is_public) {
       const ok = await confirmAction({
         title: 'Compartir receta',
-        message: 'Cualquiera que tenga el link va a poder ver esta receta (no editarla).',
+        message: 'Cualquiera que tenga el link va a poder verla y guardarse una copia. No aparece en Explorar a menos que la publiques.',
         confirmText: 'Compartir',
       });
       if (!ok) return;
@@ -53,18 +78,7 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
       }
     }
 
-    const link = getShareUrl(recipe.uuid);
-    const message = `¡Mirá esta receta de ${recipe.title}!\n${link}`;
-    try {
-      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && !navigator.share) {
-        await navigator.clipboard.writeText(link);
-        notify('Link copiado', 'Pegalo donde quieras compartir la receta.');
-        return;
-      }
-      await Share.share({ message });
-    } catch (error) {
-      console.error(error);
-    }
+    await shareRecipeLink(recipe);
   };
 
   const handleToggleFavorite = async () => {
@@ -97,18 +111,74 @@ export const RecipeDetailModal = ({ visible, recipe, onClose, onEdit, onDelete }
             </RoundButton>
           </>
         }
-        bottomBar={
+        footer={
+          <ExploreStatus recipe={recipe} onPublish={() => setPublishing(true)} onUnpublish={handleUnpublish} />
+        }
+        bottomBar={servings => (
           <Button
             variant="cook"
-            title="Agregar a la semana"
-            icon={<CalendarPlus size={20} color="#FFFFFF" strokeWidth={2.2} />}
-            onPress={() => setAddingToWeek(true)}
+            title="Agregar a compras"
+            icon={<ShoppingBasket size={20} color="#FFFFFF" strokeWidth={2.2} />}
+            disabled={!recipe.ingredients?.length}
+            onPress={() => { setShoppingServings(servings); setAddingToShopping(true); }}
           />
-        }
+        )}
       />
-      <AddToWeekSheet visible={addingToWeek} recipe={recipe} onClose={() => setAddingToWeek(false)} />
+      <AddToShoppingSheet
+        visible={addingToShopping}
+        recipe={recipe}
+        initialServings={shoppingServings}
+        onClose={() => setAddingToShopping(false)}
+      />
+      <PublishSheet
+        visible={publishing}
+        recipe={recipe}
+        onClose={() => setPublishing(false)}
+        onEdit={onEdit}
+        onPublished={patchRecipe}
+      />
       <DialogHost />
     </Modal>
+  );
+};
+
+/** Al pie del detalle: publicarla en Explorar, o cómo le va si ya está publicada. */
+const ExploreStatus = ({ recipe, onPublish, onUnpublish }: { recipe: Recipe; onPublish: () => void; onUnpublish: () => void }) => {
+  // Una copia de la receta de otra persona no se vuelve a publicar como propia.
+  if (recipe.is_copy) return null;
+  if (recipe.published_at) {
+    const saved = recipe.saved_count ?? 0;
+    return (
+      <View className="bg-white rounded-[24px] p-[18px] gap-2">
+        <View className="flex-row items-center gap-2">
+          <Compass size={20} color="#0C4B20" strokeWidth={2.2} />
+          <Text className="text-[17px] font-extrabold text-pizca-albahaca">Publicada en Explorar</Text>
+        </View>
+        <Text className="text-sm text-pizca-texto2">
+          {saved ? `${saved} ${saved === 1 ? 'persona la guardó' : 'personas la guardaron'} en su recetario.` : 'Todavía nadie la guardó.'}
+        </Text>
+        <TouchableOpacity onPress={onUnpublish} className="self-start py-1" accessibilityRole="button">
+          <Text className="text-sm font-extrabold text-pizca-tomate-texto">Dejar de publicar</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+  return (
+    <TouchableOpacity
+      onPress={onPublish}
+      activeOpacity={0.85}
+      className="flex-row items-center gap-3.5 bg-pizca-crema rounded-[24px] p-4"
+      accessibilityRole="button"
+    >
+      <View className="w-12 h-12 rounded-full bg-white items-center justify-center">
+        <Compass size={22} color="#3F3128" strokeWidth={2.2} />
+      </View>
+      <View className="flex-1 gap-0.5">
+        <Text className="text-pizca-marron font-extrabold text-[17px]">Publicar en Explorar</Text>
+        <Text className="text-pizca-texto2 font-bold text-[13px]">Que otras personas la descubran y la guarden</Text>
+      </View>
+      <ChevronRight size={20} color="#3F3128" strokeWidth={2.4} />
+    </TouchableOpacity>
   );
 };
 
@@ -140,31 +210,54 @@ interface ViewProps {
   backIcon?: 'close' | 'back';
   actions?: React.ReactNode;
   footer?: React.ReactNode;
-  /** Acción fija abajo de todo (ej. "Agregar a la semana"). */
-  bottomBar?: React.ReactNode;
+  /** Acción fija abajo de todo (ej. "Agregar a compras"). Puede recibir las porciones elegidas. */
+  bottomBar?: React.ReactNode | ((servings: number) => React.ReactNode);
   /**
    * Barra de marca arriba (página pública sin sesión). Si está, la portada va
    * recuadrada debajo y no se muestran los botones flotantes.
    */
   brandHeader?: React.ReactNode;
+  /** Si está, se puede deslizar hacia abajo para actualizar. */
+  onRefresh?: () => Promise<unknown>;
 }
 
 /** Cuerpo del detalle. Lo usan el modal y la página pública /receta/[uuid]. */
-export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, footer, bottomBar, brandHeader }: ViewProps) => {
+export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, footer, bottomBar, brandHeader, onRefresh }: ViewProps) => {
   const insets = useSafeAreaInsets();
   const [currentServings, setCurrentServings] = useState(recipe.servings || 1);
   // Ingredientes tachados mientras se cocina (no se guarda).
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [cooking, setCooking] = useState(false);
+  const [measure, setMeasure] = useState<Measure>('volume');
+
+  useEffect(() => {
+    AsyncStorage.getItem(MEASURE_KEY)
+      .then(value => { if (value === 'grams') setMeasure('grams'); })
+      .catch(() => {});
+  }, []);
+
+  const changeMeasure = (value: Measure) => {
+    setMeasure(value);
+    AsyncStorage.setItem(MEASURE_KEY, value).catch(() => {});
+  };
+
+  // Si ningún ingrediente viene en tazas/cucharadas con densidad conocida, no hay nada que convertir.
+  const canConvert = useMemo(
+    () => (recipe.ingredients ?? []).some(ing => toGrams(ing.quantity, ing.unit, ing.name) !== null),
+    [recipe.ingredients],
+  );
+  const inGrams = canConvert && measure === 'grams';
 
   const scaledIngredients: CookingIngredient[] = useMemo(
     () => (recipe.ingredients ?? []).map(ing => {
       const scaled = recipe.servings && currentServings !== recipe.servings
         ? scaleQuantity(ing.quantity, recipe.servings, currentServings)
         : ing.quantity;
-      return { quantity: formatQuantity(scaled, ing.unit), name: ing.name };
+      const grams = inGrams ? toGrams(scaled, ing.unit, ing.name) : null;
+      // "≈" solo en lo que se pasó de tazas/cucharadas: lo que ya venía en gramos es exacto.
+      return { quantity: grams !== null ? `≈ ${formatQuantity(grams, 'g')}` : formatQuantity(scaled, ing.unit), name: ing.name };
     }),
-    [recipe.ingredients, recipe.servings, currentServings],
+    [recipe.ingredients, recipe.servings, currentServings, inGrams],
   );
   const timerCount = useMemo(
     () => (recipe.steps ?? []).reduce((n, s) => n + detectTimers(s.instruction ?? '').length, 0),
@@ -191,7 +284,11 @@ export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, 
 
   return (
     <View className="flex-1 bg-pizca-fondo">
-      <ScrollView className="flex-1" showsVerticalScrollIndicator={false}>
+      <ScrollView
+        className="flex-1"
+        showsVerticalScrollIndicator={false}
+        refreshControl={onRefresh ? <PullToRefresh onRefresh={onRefresh} offset={insets.top} /> : undefined}
+      >
         {/* Portada: foto o ilustración */}
         {brandHeader ? (
           <View style={{ paddingTop: insets.top }} className="w-full max-w-3xl mx-auto">
@@ -273,31 +370,49 @@ export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, 
                 <Text className="text-[19px] font-extrabold text-pizca-marron">Ingredientes</Text>
               </View>
 
-              {recipe.servings ? (
-                <View className="flex-row items-center gap-1 bg-pizca-crema rounded-full p-1">
-                  <TouchableOpacity
-                    onPress={() => setCurrentServings(p => Math.max(1, p - 1))}
-                    className="w-8 h-8 bg-white rounded-full items-center justify-center"
-                    accessibilityLabel="Menos porciones"
-                  >
-                    <Minus size={16} color="#3F3128" strokeWidth={2.6} />
-                  </TouchableOpacity>
-                  <Text className="text-base font-extrabold text-pizca-marron min-w-[24px] text-center">{currentServings}</Text>
-                  <TouchableOpacity
-                    onPress={() => setCurrentServings(p => p + 1)}
-                    className="w-8 h-8 bg-white rounded-full items-center justify-center"
-                    accessibilityLabel="Más porciones"
-                  >
-                    <Plus size={16} color="#3F3128" strokeWidth={2.6} />
-                  </TouchableOpacity>
+              {canConvert ? (
+                <View className="flex-row bg-pizca-crema rounded-full p-1" accessibilityRole="radiogroup">
+                  {([['volume', 'Original'], ['grams', 'Gramos']] as const).map(([value, label]) => {
+                    const active = (value === 'grams') === inGrams;
+                    return (
+                      <TouchableOpacity
+                        key={value}
+                        onPress={() => changeMeasure(value)}
+                        className={`px-3.5 h-8 rounded-full items-center justify-center ${active ? 'bg-white' : ''}`}
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected: active }}
+                      >
+                        <Text className={`text-sm font-extrabold ${active ? 'text-pizca-marron' : 'text-pizca-texto2'}`}>{label}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
                 </View>
               ) : null}
             </View>
 
             {ingredientCount ? (
-              <Text className="text-xs font-bold text-pizca-texto2">
-                Tocá un ingrediente para tacharlo · {checked.size} de {ingredientCount} listos
-              </Text>
+              <View className="flex-row items-center justify-between gap-3">
+                <Text className="text-xs font-bold text-pizca-texto2 flex-1">Tocá un ingrediente para tacharlo</Text>
+                {recipe.servings ? (
+                  <View className="flex-row items-center gap-1 bg-pizca-crema rounded-full p-1">
+                    <TouchableOpacity
+                      onPress={() => setCurrentServings(p => Math.max(1, p - 1))}
+                      className="w-8 h-8 bg-white rounded-full items-center justify-center"
+                      accessibilityLabel="Menos porciones"
+                    >
+                      <Minus size={16} color="#3F3128" strokeWidth={2.6} />
+                    </TouchableOpacity>
+                    <Text className="text-base font-extrabold text-pizca-marron min-w-[24px] text-center">{currentServings}</Text>
+                    <TouchableOpacity
+                      onPress={() => setCurrentServings(p => p + 1)}
+                      className="w-8 h-8 bg-white rounded-full items-center justify-center"
+                      accessibilityLabel="Más porciones"
+                    >
+                      <Plus size={16} color="#3F3128" strokeWidth={2.6} />
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+              </View>
             ) : (
               <Text className="text-sm text-pizca-texto2">Esta receta no tiene ingredientes cargados.</Text>
             )}
@@ -399,7 +514,7 @@ export const RecipeDetailView = ({ recipe, onBack, backIcon = 'close', actions, 
           className="px-5 pt-3.5 bg-pizca-fondo border-t border-pizca-linea"
           style={{ paddingBottom: Math.max(insets.bottom, 14) + 14 }}
         >
-          <View className="w-full max-w-3xl mx-auto">{bottomBar}</View>
+          <View className="w-full max-w-3xl mx-auto">{typeof bottomBar === 'function' ? bottomBar(currentServings) : bottomBar}</View>
         </View>
       ) : null}
 

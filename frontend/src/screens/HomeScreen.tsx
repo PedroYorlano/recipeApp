@@ -14,8 +14,11 @@ import { getTodayISO } from '../utils/dates';
 import { ICONS, ILLUSTRATIONS, ISOLOGO } from '../constants/brand';
 import { Button } from '../components/ui/Button';
 import { notify, confirmAction } from '../utils/dialogs';
+import { useTabBarSpace } from '../components/FloatingTabBar';
+import { PullToRefresh } from '../components/ui/PullToRefresh';
 
 export default function HomeScreen() {
+    const tabBarSpace = useTabBarSpace();
     const {
         recipes,
         categories,
@@ -29,6 +32,7 @@ export default function HomeScreen() {
         loadingMore,
         hasMore,
         fetchMoreRecipes,
+        refreshHome,
         isAuthenticated,
         isAuthLoading,
         setEditingRecipe,
@@ -38,7 +42,7 @@ export default function HomeScreen() {
         toggleFavorite,
         user,
     } = useApp();
-    const { getPlansForDate } = usePlanner();
+    const { getPlansForDate, pullPlans } = usePlanner();
     const router = useRouter();
 
     const [selectedRecipeSnapshot, setSelectedRecipe] = useState<Recipe | null>(null);
@@ -204,8 +208,10 @@ export default function HomeScreen() {
                 key={numCols}
                 numColumns={numCols}
                 keyExtractor={(item) => item.id?.toString() || item.uuid}
+                // El plan es por la tarjeta de "hoy"; si falla, no tapa lo que sí se actualizó.
+                refreshControl={<PullToRefresh onRefresh={() => Promise.all([refreshHome(), pullPlans().catch(() => {})])} />}
                 ListHeaderComponent={header}
-                contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 32, maxWidth: 1280, width: '100%', alignSelf: 'center' }}
+                contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: tabBarSpace + 8, maxWidth: 1280, width: '100%', alignSelf: 'center' }}
                 columnWrapperStyle={numCols > 1 ? { gap: 14 } : undefined}
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"

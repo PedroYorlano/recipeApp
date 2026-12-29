@@ -5,7 +5,7 @@ import { Recipe } from '../../types';
 import { getRecipeImage } from '../../utils';
 import { RecipeCover } from '../brand/RecipeCover';
 import { ICONS } from '../../constants/brand';
-import { Heart } from 'lucide-react-native';
+import { Compass, Heart } from 'lucide-react-native';
 
 interface Props {
   item: Recipe;
@@ -39,9 +39,15 @@ export const RecipeCard = memo(function RecipeCard({ item, onPress, onToggleFavo
       activeOpacity={0.9}
       onPress={() => onPress(item)}
       accessibilityRole="button"
-      accessibilityLabel={`${item.title}${meta ? `, ${meta}` : ''}`}
+      accessibilityLabel={`${item.title}${meta ? `, ${meta}` : ''}${item.published_at ? ', publicada en Explorar' : ''}`}
     >
       <RecipeCover source={getRecipeImage(item)} seed={item.uuid || item.id} className="h-[120px]">
+        {item.published_at ? (
+          <View className="absolute top-2 left-2 flex-row items-center gap-1 px-2 h-[24px] rounded-full bg-pizca-albahaca">
+            <Compass size={12} color="#FFFFFF" strokeWidth={2.6} />
+            <Text className="text-[11px] font-extrabold text-white">Publicada</Text>
+          </View>
+        ) : null}
         <TouchableOpacity
           onPress={handleToggleFavorite}
           className="absolute top-2 right-2 w-[30px] h-[30px] bg-white rounded-full items-center justify-center"

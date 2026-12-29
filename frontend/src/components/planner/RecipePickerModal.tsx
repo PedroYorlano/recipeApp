@@ -5,25 +5,38 @@ import { Text, TextInput } from '../ui/Typography';
 import { getRecipesService } from '../../services/api';
 import { getRecipeImage } from '../../utils';
 import { Recipe } from '../../types';
-import { Search, X } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Check, Search, X } from 'lucide-react-native';
 import { RecipeCover } from '../brand/RecipeCover';
 import { recipeMeta } from '../recipes/RecipeCard';
 import { DialogHost } from '../ui/DialogHost';
-import { closeDialogOr } from '../../utils/dialogs';
+import { Button } from '../ui/Button';
+import { ServingsStepper } from '../ui/ServingsStepper';
+import { closeDialogOr, notify } from '../../utils/dialogs';
 
 interface Props {
     visible: boolean;
     onClose: () => void;
-    onSelect: (recipe: Recipe) => void;
+    /** Elegir una sola: se toca y listo. */
+    onSelect?: (recipe: Recipe) => void;
+    /** Si está, se marcan varias y se confirman juntas. `servings` es null si van las de cada receta. */
+    onSelectMany?: (recipes: Recipe[], servings: number | null) => Promise<void>;
 }
 
-export function RecipePickerModal({ visible, onClose, onSelect }: Props) {
+/** Lo que acepta el backend de una vez. */
+const MAX_SELECTED = 30;
+
+export function RecipePickerModal({ visible, onClose, onSelect, onSelectMany }: Props) {
     // Lista propia: la del Inicio depende de sus filtros (categoría, favoritos) y está paginada.
     const [search, setSearch] = useState('');
     const [recipes, setRecipes] = useState<Recipe[]>([]);
     const [nextCursor, setNextCursor] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [loadingMore, setLoadingMore] = useState(false);
+    const [selected, setSelected] = useState<Recipe[]>([]);
+    const [servings, setServings] = useState<number | null>(null);
+    const [saving, setSaving] = useState(false);
+    const insets = useSafeAreaInsets();
     const requestId = useRef(0);
     const debouncedSearch = useDebouncedValue(search.trim(), 300);
 
@@ -61,15 +74,40 @@ export function RecipePickerModal({ visible, onClose, onSelect }: Props) {
 
     const handleSelect = (recipe: Recipe) => {
         if (!recipe.uuid) return;
-        onSelect(recipe);
+        if (onSelectMany) {
+            const isSelected = selected.some(r => r.uuid === recipe.uuid);
+            if (!isSelected && selected.length >= MAX_SELECTED) {
+                notify('Son muchas', `Podés sumar hasta ${MAX_SELECTED} recetas por vez.`);
+                return;
+            }
+            setSelected(isSelected ? selected.filter(r => r.uuid !== recipe.uuid) : [...selected, recipe]);
+            return;
+        }
+        onSelect?.(recipe);
         setSearch('');
+    };
+
+    const handleConfirm = async () => {
+        if (!onSelectMany || saving) return;
+        setSaving(true);
+        try {
+            await onSelectMany(selected, servings);
+        } finally {
+            setSaving(false);
+        }
     };
 
     const handleClose = () => {
-        setSearch('');
         onClose();
     };
 
+    // Al cerrarse (también después de sumar), la próxima vez arranca de cero.
+    useEffect(() => {
+        if (visible) return;
+        setSearch('');
+        setSelected([]);
+        setServings(null);
+    }, [visible]);
 
     return (
         <Modal
@@ -80,7 +118,7 @@ export function RecipePickerModal({ visible, onClose, onSelect }: Props) {
         >
             <View className="flex-1 bg-pizca-fondo">
                 <View className="flex-row items-center justify-between px-5 pt-5 pb-3">
-                    <Text className="font-display text-[26px] text-pizca-marron" accessibilityRole="header">Elegí una receta</Text>
+                    <Text className="font-display text-[26px] text-pizca-marron" accessibilityRole="header">{onSelectMany ? 'Elegí recetas' : 'Elegí una receta'}</Text>
                     <TouchableOpacity onPress={handleClose} className="w-11 h-11 rounded-full bg-pizca-crema items-center justify-center" accessibilityLabel="Cerrar">
                         <X size={20} color="#3F3128" strokeWidth={2.4} />
                     </TouchableOpacity>
@@ -126,12 +164,15 @@ export function RecipePickerModal({ visible, onClose, onSelect }: Props) {
                                 <Text className="text-sm text-pizca-texto2 text-center">{search ? 'Probá con otro nombre o ingrediente.' : 'Agregá una desde el botón + del Inicio.'}</Text>
                             </View>
                         }
-                        renderItem={({ item }) => (
+                        renderItem={({ item }) => {
+                          const isSelected = selected.some(r => r.uuid === item.uuid);
+                          return (
                             <Pressable
-                                className="flex-1 bg-white rounded-[20px] overflow-hidden mb-3 max-w-[50%]"
+                                className={`flex-1 bg-white rounded-[20px] overflow-hidden mb-3 max-w-[50%] border-2 ${isSelected ? 'border-pizca-mostaza' : 'border-transparent'}`}
                                 style={{ boxShadow: '0 2px 10px rgba(63,49,40,0.08)' }}
                                 onPress={() => handleSelect(item)}
-                                accessibilityRole="button"
+                                accessibilityRole={onSelectMany ? 'checkbox' : 'button'}
+                                accessibilityState={onSelectMany ? { checked: isSelected } : undefined}
                                 accessibilityLabel={item.title}
                             >
                                 <RecipeCover source={getRecipeImage(item)} seed={item.uuid || item.id} className="h-[100px]" illustrationSize={48} />
@@ -139,10 +180,52 @@ export function RecipePickerModal({ visible, onClose, onSelect }: Props) {
                                     <Text className="text-sm font-extrabold text-pizca-marron leading-[18px]" numberOfLines={2}>{item.title}</Text>
                                     {recipeMeta(item) ? <Text className="text-xs font-bold text-pizca-texto2">{recipeMeta(item)}</Text> : null}
                                 </View>
+                                {isSelected ? (
+                                    <View className="absolute top-2 right-2 w-7 h-7 rounded-full bg-pizca-albahaca items-center justify-center">
+                                        <Check size={16} color="#FFFFFF" strokeWidth={3.2} />
+                                    </View>
+                                ) : null}
                             </Pressable>
-                        )}
+                          );
+                        }}
                     />
                 )}
+
+                {onSelectMany && selected.length ? (
+                    <View
+                        className="px-5 pt-3.5 gap-3 bg-pizca-fondo border-t border-pizca-linea"
+                        style={{ paddingBottom: Math.max(insets.bottom, 14) + 14 }}
+                    >
+                        <View className="flex-row items-center justify-between gap-3 min-h-[48px]">
+                            <View className="flex-1">
+                                <Text className="text-[13px] font-extrabold text-pizca-marron">¿Para cuántas personas?</Text>
+                                {servings === null
+                                    ? <Text className="text-xs font-bold text-pizca-texto2">Las porciones de cada receta</Text>
+                                    : (
+                                        <TouchableOpacity onPress={() => setServings(null)} className="self-start py-1" accessibilityRole="button">
+                                            <Text className="text-xs font-extrabold text-pizca-mostaza-texto">Usar las de cada receta</Text>
+                                        </TouchableOpacity>
+                                    )}
+                            </View>
+                            {servings === null ? (
+                                <TouchableOpacity
+                                    onPress={() => setServings(Math.max(1, ...selected.map(r => r.servings ?? 1)))}
+                                    className="h-10 px-3.5 rounded-[12px] bg-pizca-crema justify-center"
+                                    accessibilityRole="button"
+                                    accessibilityLabel="Cambiar porciones"
+                                >
+                                    <Text className="text-sm font-extrabold text-pizca-marron">Cambiar</Text>
+                                </TouchableOpacity>
+                            ) : <ServingsStepper value={servings} onChange={setServings} />}
+                        </View>
+                        <Button
+                            variant="cook"
+                            title={selected.length === 1 ? 'Sumar 1 receta' : `Sumar ${selected.length} recetas`}
+                            loading={saving}
+                            onPress={handleConfirm}
+                        />
+                    </View>
+                ) : null}
             </View>
           <DialogHost />
         </Modal>

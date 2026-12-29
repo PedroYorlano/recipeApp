@@ -1,0 +1,52 @@
+{# Tablas y estilos inline: es lo que entienden Gmail y Outlook. Las imágenes viven en frontend/public/email. #}
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="supported-color-schemes" content="light">
+  <title>{{ title }}</title>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;800&family=Ranchers&display=swap" rel="stylesheet">
+</head>
+<body style="margin:0;padding:0;background-color:#FFF9EC;">
+  <div style="display:none;max-height:0;overflow:hidden;">{{ intro }} El código vence en {{ minutes }} minutos.</div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#FFF9EC" style="background-color:#FFF9EC;">
+    <tr>
+      <td align="center" style="padding:32px 16px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;font-family:'Nunito Sans',-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;color:#3F3128;">
+          <tr>
+            <td style="padding-bottom:24px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td width="60" align="left" valign="bottom"><img src="{{ web_url }}/email/tomate.png" width="48" alt="" style="display:block;border:0;"></td>
+                  <td align="center"><img src="{{ web_url }}/email/logo.png" width="112" alt="PIZCA" style="display:block;border:0;margin:0 auto;color:#BE9F00;font-size:32px;font-weight:800;"></td>
+                  <td width="60" align="right" valign="top"><img src="{{ web_url }}/email/zanahoria.png" width="44" alt="" style="display:block;border:0;"></td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" bgcolor="#FFFFFF" style="background-color:#FFFFFF;border:1px solid #EADFC8;border-radius:20px;padding:32px 24px;">
+              <h1 style="margin:0 0 12px;font-family:'Ranchers','Nunito Sans',-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:32px;line-height:36px;color:#3F3128;">{{ title }}</h1>
+              <p style="margin:0 0 24px;font-size:16px;line-height:24px;color:#6B5A4E;">{{ intro }}</p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td align="center" bgcolor="#FAECD2" style="background-color:#FAECD2;border-radius:16px;padding:20px 8px;font-size:36px;line-height:40px;font-weight:800;letter-spacing:8px;color:#3F3128;">{{ code }}</td>
+                </tr>
+              </table>
+              <p style="margin:16px 0 0;font-size:14px;line-height:20px;color:#6B5A4E;">Vence en <strong style="color:#3F3128;">{{ minutes }} minutos</strong>.</p>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding:24px 16px 0;font-size:13px;line-height:20px;color:#6B5A4E;">
+              {{ ignore }}<br>No le pases este código a nadie.<br><br>
+              <a href="{{ web_url }}" style="color:#7A6500;font-weight:800;text-decoration:none;">Pizca</a> · Tu recetario, siempre a mano.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
